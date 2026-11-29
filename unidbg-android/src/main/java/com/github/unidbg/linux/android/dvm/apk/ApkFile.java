@@ -109,6 +109,14 @@ class ApkFile implements Apk {
         }
     }
 
+    boolean isSplitFor(String packageName) {
+        if (!packageName.equals(getPackageName()) || apkMeta == null) {
+            return false;
+        }
+        String splitName = apkMeta.getSplit();
+        return splitName != null && !splitName.trim().isEmpty();
+    }
+
     @Override
     public File getParentFile() {
         return apkFile.getParentFile();

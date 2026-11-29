@@ -17,6 +17,8 @@ import java.io.File;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryMXBean;
 import java.lang.management.MemoryUsage;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -85,6 +87,7 @@ public abstract class BaseVM implements VM, DvmClassFactory {
 
     private final AndroidEmulator emulator;
     private final Apk apk;
+    private final File apkFile;
 
     final Set<String> notFoundClassSet = new HashSet<>();
 
@@ -95,7 +98,8 @@ public abstract class BaseVM implements VM, DvmClassFactory {
 
     BaseVM(AndroidEmulator emulator, File apkFile) {
         this.emulator = emulator;
-        this.apk = apkFile == null ? null : ApkFactory.createApk(apkFile);
+        this.apkFile = apkFile == null ? null : apkFile.getAbsoluteFile();
+        this.apk = apkFile == null ? null : ApkFactory.createApk(this.apkFile);
     }
 
     final static class ObjRef {
@@ -270,13 +274,46 @@ public abstract class BaseVM implements VM, DvmClassFactory {
         }
 
         ApkLibraryFile libraryFile = findLibrary(apk, soName);
-        if (libraryFile == null) {
-            File split = new File(apk.getParentFile(), emulator.is64Bit() ? "config.arm64_v8a.apk" : "config.armeabi_v7a.apk");
-            if (split.canRead()) {
-                libraryFile = findLibrary(ApkFactory.createApk(split), soName);
+        if (libraryFile != null) {
+            return libraryFile;
+        }
+        File parent = apkFile.getParentFile();
+        String packageName = apk.getPackageName();
+        if (parent == null || packageName == null || packageName.trim().isEmpty()) {
+            return null;
+        }
+
+        File standard = new File(parent, emulator.is64Bit() ? "config.arm64_v8a.apk" : "config.armeabi_v7a.apk");
+        libraryFile = findSplitLibrary(standard, packageName, soName);
+        if (libraryFile != null) {
+            return libraryFile;
+        }
+        File[] others = parent.listFiles(file -> !file.equals(standard) && !file.equals(apkFile) &&
+                file.getName().toLowerCase(Locale.ROOT).endsWith(".apk"));
+        if (others != null) {
+            Arrays.sort(others, Comparator.comparing(File::getName));
+            for (File candidate : others) {
+                libraryFile = findSplitLibrary(candidate, packageName, soName);
+                if (libraryFile != null) {
+                    return libraryFile;
+                }
             }
         }
-        return libraryFile;
+        return null;
+    }
+
+    private ApkLibraryFile findSplitLibrary(File file, String packageName, String soName) {
+        if (file.equals(apkFile) || !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) || !file.canRead()) {
+            return null;
+        }
+        try {
+            Apk split = ApkFactory.openSplitFor(file, packageName);
+            return split == null ? null : findLibrary(split, soName);
+        } catch (RuntimeException e) {
+            // 同目录可能有损坏或不完整的 APK，继续检查其余候选。
+            log.debug("Skipping split candidate: {}", file, e);
+            return null;
+        }
     }
 
     @Override
