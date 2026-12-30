@@ -2,15 +2,13 @@ package com.github.unidbg.linux.android.dvm;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
-import java.util.ArrayList;
-import java.util.List;
 
-public class DvmField extends Hashable {
+public class DvmField {
 
-    private final DvmClass dvmClass;
+    final DvmClass dvmClass;
     final String fieldName;
     final String fieldType;
-    private final boolean isStatic;
+    final boolean isStatic;
 
     DvmField(DvmClass dvmClass, String fieldName, String fieldType, boolean isStatic) {
         this.dvmClass = dvmClass;
@@ -37,7 +35,7 @@ public class DvmField extends Hashable {
 
     private volatile String signatureCache;
 
-    final String getSignature() {
+    public final String getSignature() {
         String signature = signatureCache;
         if (signature != null) {
             return signature;
@@ -51,181 +49,170 @@ public class DvmField extends Hashable {
         return signature;
     }
 
-    private Shorty[] shortyCache;
+    private Shorty shortyCache;
 
     public final Shorty decodeShorty() {
-        if (shortyCache != null) {
-            return shortyCache[0];
+        if (shortyCache == null) {
+            shortyCache = Shorty.parse(getFieldType())[0];
         }
+        return shortyCache;
+    }
 
-        char[] chars = getFieldType().toCharArray();
-        List<Shorty> list = new ArrayList<>(chars.length);
-        int arrayDimensions = 0;
-        boolean isType = false;
-        Shorty shorty = null;
-        StringBuilder binaryName = new StringBuilder();
-        for (int i = 0; i < chars.length; i++) {
-            char c = chars[i];
+    /**
+     * Read the field from the {@link Jni}, which has a method for each type.
+     * @return the boxed value
+     */
+    final Object get(char type, DvmObject<?> object) {
+        Jni jni = dvmClass.checkJni();
+        return isStatic ? getStatic(jni, type) : get(jni, type, object);
+    }
 
-            if (isType) {
-                if (c == ';') {
-                    isType = false;
-                    shorty.setBinaryName(binaryName.toString());
-                    binaryName.delete(0, binaryName.length());
-                } else {
-                    binaryName.append(c);
-                }
-                continue;
-            }
-
-            char type = '0';
-            switch (c) {
-                case 'L':
-                    isType = true;
-                    type = c;
-                    break;
-                case 'B':
-                case 'C':
-                case 'I':
-                case 'S':
-                case 'Z':
-                case 'D':
-                case 'F':
-                case 'J':
-                    type = c;
-                    break;
-                case '[':
-                    arrayDimensions++;
-                    break;
-                default:
-                    throw new IllegalStateException("i=" + i + ", char=" + chars[i] + ", fieldType=" + fieldType);
-            }
-
-            if (type == '0') {
-                continue;
-            }
-
-            shorty = new Shorty(arrayDimensions, type);
-            list.add(shorty);
-            arrayDimensions = 0;
+    private Object get(Jni jni, char type, DvmObject<?> object) {
+        BaseVM vm = dvmClass.vm;
+        switch (type) {
+            case 'L':
+                return jni.getObjectField(vm, object, this);
+            case 'Z':
+                return jni.getBooleanField(vm, object, this);
+            case 'B':
+                return jni.getByteField(vm, object, this);
+            case 'C':
+                return jni.getCharField(vm, object, this);
+            case 'S':
+                return jni.getShortField(vm, object, this);
+            case 'I':
+                return jni.getIntField(vm, object, this);
+            case 'J':
+                return jni.getLongField(vm, object, this);
+            case 'F':
+                return jni.getFloatField(vm, object, this);
+            case 'D':
+                return jni.getDoubleField(vm, object, this);
+            default:
+                throw new IllegalStateException("type=" + type);
         }
-        shortyCache = list.toArray(new Shorty[0]);
-        return shortyCache[0];
     }
 
-    DvmObject<?> getStaticObjectField() {
+    private Object getStatic(Jni jni, char type) {
         BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).getStaticObjectField(vm, dvmClass, this);
+        switch (type) {
+            case 'L':
+                return jni.getStaticObjectField(vm, dvmClass, this);
+            case 'Z':
+                return jni.getStaticBooleanField(vm, dvmClass, this);
+            case 'B':
+                return jni.getStaticByteField(vm, dvmClass, this);
+            case 'C':
+                return jni.getStaticCharField(vm, dvmClass, this);
+            case 'S':
+                return jni.getStaticShortField(vm, dvmClass, this);
+            case 'I':
+                return jni.getStaticIntField(vm, dvmClass, this);
+            case 'J':
+                return jni.getStaticLongField(vm, dvmClass, this);
+            case 'F':
+                return jni.getStaticFloatField(vm, dvmClass, this);
+            case 'D':
+                return jni.getStaticDoubleField(vm, dvmClass, this);
+            default:
+                throw new IllegalStateException("type=" + type);
+        }
     }
 
-    boolean getStaticBooleanField() {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).getStaticBooleanField(vm, dvmClass, this);
+    /**
+     * Write the field through the {@link Jni}.
+     * @param value boxed
+     */
+    final void set(char type, DvmObject<?> object, Object value) {
+        Jni jni = dvmClass.checkJni();
+        if (isStatic) {
+            setStatic(jni, type, value);
+        } else {
+            set(jni, type, object, value);
+        }
     }
 
-    byte getStaticByteField() {
+    private void set(Jni jni, char type, DvmObject<?> object, Object value) {
         BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).getStaticByteField(vm, dvmClass, this);
+        switch (type) {
+            case 'L':
+                jni.setObjectField(vm, object, this, (DvmObject<?>) value);
+                break;
+            case 'Z':
+                jni.setBooleanField(vm, object, this, (Boolean) value);
+                break;
+            case 'B':
+                jni.setByteField(vm, object, this, (Byte) value);
+                break;
+            case 'C':
+                jni.setCharField(vm, object, this, (Character) value);
+                break;
+            case 'S':
+                jni.setShortField(vm, object, this, (Short) value);
+                break;
+            case 'I':
+                jni.setIntField(vm, object, this, (Integer) value);
+                break;
+            case 'J':
+                jni.setLongField(vm, object, this, (Long) value);
+                break;
+            case 'F':
+                jni.setFloatField(vm, object, this, (Float) value);
+                break;
+            case 'D':
+                jni.setDoubleField(vm, object, this, (Double) value);
+                break;
+            default:
+                throw new IllegalStateException("type=" + type);
+        }
     }
 
-    int getStaticIntField() {
+    private void setStatic(Jni jni, char type, Object value) {
         BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).getStaticIntField(vm, dvmClass, this);
+        switch (type) {
+            case 'L':
+                jni.setStaticObjectField(vm, dvmClass, this, (DvmObject<?>) value);
+                break;
+            case 'Z':
+                jni.setStaticBooleanField(vm, dvmClass, this, (Boolean) value);
+                break;
+            case 'B':
+                jni.setStaticByteField(vm, dvmClass, this, (Byte) value);
+                break;
+            case 'C':
+                jni.setStaticCharField(vm, dvmClass, this, (Character) value);
+                break;
+            case 'S':
+                jni.setStaticShortField(vm, dvmClass, this, (Short) value);
+                break;
+            case 'I':
+                jni.setStaticIntField(vm, dvmClass, this, (Integer) value);
+                break;
+            case 'J':
+                jni.setStaticLongField(vm, dvmClass, this, (Long) value);
+                break;
+            case 'F':
+                jni.setStaticFloatField(vm, dvmClass, this, (Float) value);
+                break;
+            case 'D':
+                jni.setStaticDoubleField(vm, dvmClass, this, (Double) value);
+                break;
+            default:
+                throw new IllegalStateException("type=" + type);
+        }
     }
 
-    DvmObject<?> getObjectField(DvmObject<?> dvmObject) {
+    final DvmObject<?> toReflectedField() {
         BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).getObjectField(vm, dvmObject, this);
+        DvmObject<?> object = dvmClass.checkJni().toReflectedField(vm, dvmClass, this);
+        return object == null ? newReflectedField() : object;
     }
 
-    byte getByteField(DvmObject<?> dvmObject) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).getByteField(vm, dvmObject, this);
-    }
-
-    int getIntField(DvmObject<?> dvmObject) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).getIntField(vm, dvmObject, this);
-    }
-
-    long getLongField(DvmObject<?> dvmObject) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).getLongField(vm, dvmObject, this);
-    }
-
-    float getFloatField(DvmObject<?> dvmObject) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).getFloatField(vm, dvmObject, this);
-    }
-
-    void setObjectField(DvmObject<?> dvmObject, DvmObject<?> value) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).setObjectField(vm, dvmObject, this, value);
-    }
-
-    int getBooleanField(DvmObject<?> dvmObject) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).getBooleanField(vm, dvmObject, this) ? VM.JNI_TRUE : VM.JNI_FALSE;
-    }
-
-    void setIntField(DvmObject<?> dvmObject, int value) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).setIntField(vm, dvmObject, this, value);
-    }
-    
-    void setLongField(DvmObject<?> dvmObject, long value) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).setLongField(vm, dvmObject, this, value);
-    }
-
-    void setBooleanField(DvmObject<?> dvmObject, boolean value) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).setBooleanField(vm, dvmObject, this, value);
-    }
-
-    void setFloatField(DvmObject<?> dvmObject, float value) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).setFloatField(vm, dvmObject, this, value);
-    }
-    
-    void setDoubleField(DvmObject<?> dvmObject, double value) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).setDoubleField(vm, dvmObject, this, value);
-    }
-
-    void setStaticObjectField(DvmObject<?> value) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).setStaticObjectField(vm, dvmClass, this, value);
-    }
-
-    void setStaticBooleanField(boolean value) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).setStaticBooleanField(vm, dvmClass, this, value);
-    }
-
-    void setStaticIntField(int value) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).setStaticIntField(vm, dvmClass, this, value);
-    }
-
-    void setStaticLongField(long value) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).setStaticLongField(vm, dvmClass, this, value);
-    }
-
-    void setStaticFloatField(float value) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).setStaticFloatField(vm, dvmClass, this, value);
-    }
-
-    void setStaticDoubleField(double value) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).setStaticDoubleField(vm, dvmClass, this, value);
-    }
-
-    long getStaticLongField() {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).getStaticLongField(vm, dvmClass, this);
+    /**
+     * @return a java.lang.reflect.Field whose value is this.
+     */
+    final DvmObject<?> newReflectedField() {
+        return dvmClass.vm.resolveClass("java/lang/reflect/Field").newObject(this);
     }
 
     public Field filed;

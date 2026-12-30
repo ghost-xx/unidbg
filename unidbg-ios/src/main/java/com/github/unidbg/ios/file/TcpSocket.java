@@ -1,267 +1,374 @@
 package com.github.unidbg.ios.file;
 
-import com.alibaba.fastjson.util.IOUtils;
 import com.github.unidbg.Emulator;
-import com.github.unidbg.arm.backend.Backend;
-import com.github.unidbg.file.FileIO;
-import com.github.unidbg.ios.struct.attr.AttrList;
+import com.github.unidbg.ios.DarwinErrno;
+import com.github.unidbg.ios.DarwinInterface;
+import com.github.unidbg.ios.DarwinSyscallHandler;
+import com.github.unidbg.ios.struct.kernel.ConnectionInfoRequest;
+import com.github.unidbg.pointer.UnidbgPointer;
 import com.github.unidbg.unix.UnixEmulator;
-import com.github.unidbg.utils.Inspector;
+import com.github.unidbg.unix.file.StreamSocket;
+import com.github.unidbg.unix.file.TcpChannel;
 import com.sun.jna.Pointer;
-import org.apache.commons.codec.binary.Hex;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.ServerSocket;
-import java.net.Socket;
-import java.net.SocketException;
-import java.util.Arrays;
+import java.net.SocketOption;
+import java.net.StandardSocketOptions;
 
-public class TcpSocket extends SocketIO implements FileIO {
+public class TcpSocket extends InetSocketIO implements StreamSocket {
 
-    private static final Logger log = LoggerFactory.getLogger(TcpSocket.class);
+    private static final int BUFFER_SIZE = 0x20000;
 
-    private final Socket socket;
-    private ServerSocket serverSocket;
-
-    private final Emulator<?> emulator;
+    private final DarwinTcpChannel channel;
 
     public TcpSocket(Emulator<?> emulator) {
-        this(emulator, new Socket());
+        this(emulator, AF_INET);
     }
 
-    private TcpSocket(Emulator<?> emulator, Socket socket) {
-        this.emulator = emulator;
-        this.socket = socket;
+    public TcpSocket(Emulator<?> emulator, short family) {
+        this(emulator, family, new DarwinTcpChannel());
+    }
+
+    private TcpSocket(Emulator<?> emulator, short family, DarwinTcpChannel channel) {
+        super(emulator, family, null, BUFFER_SIZE, BUFFER_SIZE);
+        this.channel = channel;
         if (emulator.getSyscallHandler().isVerbose()) {
             System.out.printf("Tcp opened '%s' from %s%n", this, emulator.getContext().getLRPointer());
         }
     }
 
-    private OutputStream outputStream;
-    private InputStream inputStream;
-
     @Override
     public void close() {
-        com.alibaba.fastjson.util.IOUtils.close(outputStream);
-        com.alibaba.fastjson.util.IOUtils.close(inputStream);
-        com.alibaba.fastjson.util.IOUtils.close(socket);
-        com.alibaba.fastjson.util.IOUtils.close(serverSocket);
+        super.close();
+
+        channel.close();
     }
 
     @Override
-    public int write(byte[] data) {
-        try {
-            if (log.isDebugEnabled()) {
-                Inspector.inspect(data, "write hex=" + Hex.encodeHexString(data));
-            }
-            outputStream.write(data);
-            return data.length;
-        } catch (IOException e) {
-            log.debug("write failed", e);
-            return -1;
-        }
+    protected int bind(InetSocketAddress address) throws IOException {
+        return channel.bind(address);
     }
 
-    private byte[] receiveBuf;
+    private boolean boundByConnect; // not by a bind, nor by the listener that accepted it
 
     @Override
-    public int read(Backend backend, Pointer buffer, int count) {
-        try {
-            if (receiveBuf == null) {
-                receiveBuf = new byte[socket.getReceiveBufferSize()];
-            }
-            int read = inputStream.read(receiveBuf, 0, Math.min(count, receiveBuf.length));
-            if (read <= 0) {
-                return read;
-            }
-
-            byte[] data = Arrays.copyOf(receiveBuf, read);
-            buffer.write(0, data, 0, data.length);
-            if (log.isDebugEnabled()) {
-                Inspector.inspect(data, "read");
-            }
-            return data.length;
-        } catch (IOException e) {
-            log.debug("read failed", e);
-            return -1;
-        }
+    protected int connect(InetSocketAddress address) throws IOException {
+        boundByConnect |= channel.getLocalAddress().getPort() == 0;
+        return channel.connect(address);
     }
 
     @Override
-    public int listen(int backlog) {
-        try {
-            serverSocket = new ServerSocket();
-            com.alibaba.fastjson.util.IOUtils.close(socket);
-            serverSocket.bind(socket.getLocalSocketAddress(), backlog);
-            if (emulator.getSyscallHandler().isVerbose()) {
-                System.out.printf("Tcp listen '%s' from %s%n", this, emulator.getContext().getLRPointer());
-            }
-            return 0;
-        } catch (IOException e) {
-            log.debug("listen failed", e);
-            emulator.getMemory().setErrno(UnixEmulator.EOPNOTSUPP);
-            return -1;
-        }
+    public boolean isConnecting() {
+        return channel.isConnecting();
     }
 
     @Override
-    protected int bind_ipv4(Pointer addr, int addrlen) {
-        int sa_family = addr.getByte(1);
-        if (sa_family != AF_INET) {
-            throw new AbstractMethodError("sa_family=" + sa_family);
-        }
-
-        try {
-            int port = Short.reverseBytes(addr.getShort(2)) & 0xffff;
-            InetSocketAddress address = new InetSocketAddress(InetAddress.getByAddress(addr.getByteArray(4, 4)), port);
-            if (log.isDebugEnabled()) {
-                byte[] data = addr.getByteArray(0, addrlen);
-                Inspector.inspect(data, "address=" + address);
-            }
-            socket.bind(address);
-            if (emulator.getSyscallHandler().isVerbose()) {
-                System.out.printf("Tcp bind '%s' from %s%n", this, emulator.getContext().getLRPointer());
-            }
-            return 0;
-        } catch (IOException e) {
-            log.debug("bind ipv4 failed", e);
-            emulator.getMemory().setErrno(UnixEmulator.EADDRINUSE);
-            return -1;
-        }
+    public int getConnectResult() {
+        return channel.getConnectResult();
     }
 
     @Override
-    protected int connect_ipv4(Pointer addr, int addrlen) {
-        if (log.isDebugEnabled()) {
-            byte[] data = addr.getByteArray(0, addrlen);
-            Inspector.inspect(data, "addr");
-        }
-
-        int sa_family = addr.getByte(1);
-        if (sa_family != AF_INET) {
-            throw new AbstractMethodError("sa_family=" + sa_family);
-        }
-
-        try {
-            int port = Short.reverseBytes(addr.getShort(2)) & 0xffff;
-            InetSocketAddress address = new InetSocketAddress(InetAddress.getByAddress(addr.getByteArray(4, 4)), port);
-            socket.connect(address);
-            outputStream = socket.getOutputStream();
-            inputStream = socket.getInputStream();
-            if (emulator.getSyscallHandler().isVerbose()) {
-                System.out.printf("Tcp connected '%s' from %s%n", this, emulator.getContext().getLRPointer());
-            }
-            return 0;
-        } catch (IOException e) {
-            log.debug("connect ipv4 failed", e);
-            emulator.getMemory().setErrno(UnixEmulator.ECONNREFUSED);
-            return -1;
-        }
+    protected boolean isConnected() {
+        return channel.isConnecting() || channel.isConnected(); // in this order, as it may connect in between
     }
 
     @Override
-    protected int connect_ipv6(Pointer addr, int addrlen) {
-        if (log.isDebugEnabled()) {
-            byte[] data = addr.getByteArray(0, addrlen);
-            Inspector.inspect(data, "addr");
-        }
+    public int getConnectionState() {
+        return channel.isConnected() ? SOCKEV_CONNECTED : channel.isDisconnected() ? SOCKEV_DISCONNECTED : 0;
+    }
 
-        int sa_family = addr.getShort(0);
-        if (sa_family != AF_INET6) {
-            throw new AbstractMethodError("sa_family=" + sa_family);
-        }
+    @Override
+    public int getAcceptedPort() {
+        return channel.getAcceptedPort();
+    }
 
-        try {
-            int port = Short.reverseBytes(addr.getShort(2)) & 0xffff;
-            InetSocketAddress address = new InetSocketAddress(InetAddress.getByAddress(addr.getByteArray(8, 16)), port);
-            socket.connect(address);
-            outputStream = socket.getOutputStream();
-            inputStream = socket.getInputStream();
-            if (emulator.getSyscallHandler().isVerbose()) {
-                System.out.printf("Tcp connected '%s' from %s%n", this, emulator.getContext().getLRPointer());
-            }
-            return 0;
-        } catch (IOException e) {
-            log.debug("connect ipv6 failed", e);
-            emulator.getMemory().setErrno(UnixEmulator.ECONNREFUSED);
-            return -1;
-        }
+    @Override
+    protected InetSocketAddress getLocalSocketAddress() throws IOException {
+        return channel.getLocalAddress();
+    }
+
+    @Override
+    protected InetSocketAddress getRemoteSocketAddress() throws IOException {
+        return channel.getRemoteAddress();
     }
 
     @Override
     public int getpeername(Pointer addr, Pointer addrlen) {
-        InetSocketAddress remote = (InetSocketAddress) socket.getRemoteSocketAddress();
-        fillAddress(remote, addr, addrlen);
-        return 0;
+        return channel.isDisconnected() ? -UnixEmulator.EINVAL : super.getpeername(addr, addrlen);
     }
 
-    @Override
-    protected InetSocketAddress getLocalSocketAddress() {
-        return (InetSocketAddress) socket.getLocalSocketAddress();
-    }
+    private static final int SIOCGCONNINFO64 = 0xc0407398;
+
+    private static final int CIF_CONNECTING = 0x1; /* connection is being connected */
+    private static final int CIF_CONNECTED = 0x2; /* connection is connected */
+    private static final int CIF_DISCONNECTED = 0x8; /* connection is disconnected */
+    private static final int CIF_BOUND = 0x20 | 0x40; /* bound to an address and to a port */
+    private static final int CIF_PREFERRED = 0x80; /* connection is preferred */
+
+    private static final int CIAUX_TCP = 0x1; /* TCP auxiliary data */
+    private static final int TCP_INFO_SIZE = 212;
 
     @Override
-    protected void setKeepAlive(int keepAlive) throws SocketException {
-        socket.setKeepAlive(keepAlive != 0);
-    }
-
-    @Override
-    protected void setSocketRecvBuf(int recvBuf) throws SocketException {
-        socket.setReceiveBufferSize(recvBuf);
-    }
-
-    @Override
-    protected void setReuseAddress(int reuseAddress) throws SocketException {
-        socket.setReuseAddress(reuseAddress != 0);
-    }
-
-    @Override
-    protected void setTcpNoDelay(int tcpNoDelay) throws SocketException {
-        socket.setTcpNoDelay(tcpNoDelay != 0);
-    }
-
-    @Override
-    protected int getTcpNoDelay() throws SocketException {
-        return socket.getTcpNoDelay() ? 1 : 0;
-    }
-
-    @Override
-    public int shutdown(int how) {
-        switch (how) {
-            case SHUT_RD:
-            case SHUT_WR:
-                com.alibaba.fastjson.util.IOUtils.close(outputStream);
-                outputStream = null;
-                return 0;
-            case SHUT_RDWR:
-                com.alibaba.fastjson.util.IOUtils.close(outputStream);
-                IOUtils.close(inputStream);
-                outputStream = null;
-                inputStream = null;
-                return 0;
+    public int ioctl(Emulator<?> emulator, long request, long argp) {
+        if ((int) request == SIOCGCONNINFO64) {
+            ConnectionInfoRequest info = new ConnectionInfoRequest(UnidbgPointer.pointer(emulator, argp));
+            info.unpack();
+            try {
+                fillConnectionInfo(info);
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+            info.pack();
+            return 0;
         }
+        return super.ioctl(emulator, request, argp);
+    }
 
-        return super.shutdown(how);
+    /**
+     * What copyconninfo gives, which calls twice: first without room, for the sizes. The statistics of TCP are all 0 on an iPhone 5s
+     * with iOS 7.1.2 as well.
+     */
+    private void fillConnectionInfo(ConnectionInfoRequest info) throws IOException {
+        InetSocketAddress remote = getRemoteSocketAddress();
+        int state = getConnectionState();
+        info.flags = state == SOCKEV_CONNECTED ? CIF_CONNECTED | CIF_PREFERRED : state == SOCKEV_DISCONNECTED ? CIF_DISCONNECTED : channel.isConnecting() ? CIF_CONNECTING : 0;
+        if (!boundByConnect) {
+            info.flags |= CIF_BOUND;
+        }
+        DarwinInterface networkInterface = remote == null ? null : getInterface(getLocalSocketAddress().getAddress());
+        info.ifindex = networkInterface == null ? 0 : networkInterface.getIndex();
+        info.error = DarwinErrno.fromLinux(channel.getError());
+        info.src_len = copyOut(toSockaddr(getLocalSocketAddress()), info.src, info.src_len);
+        info.dst_len = copyOut(toSockaddr(remote == null ? new InetSocketAddress(0) : remote), info.dst, info.dst_len);
+        info.aux_type = CIAUX_TCP;
+        info.aux_len = copyOut(new byte[TCP_INFO_SIZE], info.aux_data, info.aux_len);
+    }
+
+    /**
+     * @return null when no interface has the address
+     */
+    private DarwinInterface getInterface(InetAddress local) {
+        for (DarwinInterface networkInterface : getNetworkInterfaces(emulator)) {
+            if (networkInterface.hasAddress(local)) {
+                return networkInterface;
+            }
+        }
+        return null;
+    }
+
+    private static final int TCP_CONNECTION_INFO = 0x106; // since iOS 9, but an app can ask while the libraries are those of 7.1
+    private static final int TCP_INFO = 0x200;
+
+    private final TcpStatistics statistics = new TcpStatistics();
+
+    @Override
+    public int getsockopt(int level, int optname, Pointer optval, Pointer optlen) {
+        if (level != IPPROTO_TCP || optname != TCP_INFO && optname != TCP_CONNECTION_INFO) {
+            return super.getsockopt(level, optname, optval, optlen);
+        }
+        try {
+            int state = getState();
+            InetSocketAddress local = getLocalSocketAddress();
+            DarwinInterface networkInterface = state > TcpStatistics.STATE_LISTEN ? getInterface(local.getAddress()) : null;
+            return writeOption(optname == TCP_CONNECTION_INFO ? statistics.toConnectionInfo(state, networkInterface, getReceiveBufferSize()) :
+                    statistics.toStruct(state, networkInterface, local, getRemoteSocketAddress(), getReceiveBufferSize(), DarwinSyscallHandler.getKernelVersion(emulator)), optval, optlen);
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /**
+     * @return the state of the protocol
+     */
+    private int getState() {
+        if (channel.isListening()) {
+            return TcpStatistics.STATE_LISTEN;
+        }
+        if (channel.isConnecting()) {
+            return TcpStatistics.STATE_SYN_SENT;
+        }
+        if (!channel.isConnected()) {
+            return TcpStatistics.STATE_CLOSED;
+        }
+        return channel.isEndedByPeer() ? TcpStatistics.STATE_CLOSE_WAIT : channel.isOutputEnded() ? TcpStatistics.STATE_FIN_WAIT_2 : TcpStatistics.STATE_ESTABLISHED;
+    }
+
+    /**
+     * @return the size that the whole data has
+     */
+    private int copyOut(byte[] data, long address, int size) {
+        Pointer buffer = UnidbgPointer.pointer(emulator, address);
+        if (buffer != null) {
+            buffer.write(0, data, 0, Math.min(size, data.length));
+        }
+        return data.length;
+    }
+
+    @Override
+    public int listen(int backlog) {
+        return channel.listen(backlog);
+    }
+
+    @Override
+    public boolean canAccept() {
+        return channel.canAccept();
+    }
+
+    @Override
+    public TcpSocket accept(Pointer addr, Pointer addrlen) {
+        if (!channel.isListening()) {
+            return null;
+        }
+        try {
+            TcpChannel connection = channel.accept(isNonBlock(), 0); // SO_RCVTIMEO means nothing for it
+            if (connection == null) {
+                return null;
+            }
+            TcpSocket socket = new TcpSocket(emulator, family, (DarwinTcpChannel) connection);
+            socket.inheritOptions(this);
+            if (addr != null) {
+                socket.getpeername(addr, addrlen);
+            }
+            return socket;
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @Override
+    public boolean isListening() {
+        return channel.isListening();
+    }
+
+    @Override
+    protected int send(byte[] data, boolean dontWait, Pointer dest_addr, int addrlen) {
+        int count = channel.write(data, dontWait, getSendTimeout()); // the address means nothing for a connection
+        if (count > 0) {
+            statistics.onSent(count);
+        }
+        return count;
+    }
+
+    @Override
+    public boolean canWrite() {
+        return channel.canWrite();
+    }
+
+    @Override
+    protected int receive(Pointer buf, int len, boolean peek, Pointer src_addr, Pointer addrlen) {
+        int count = len == 0 && channel.isConnected() ? 0 : channel.receive(buf, len, peek, isNonBlock(), getReceiveTimeout());
+        if (count > 0 && !peek) {
+            statistics.onReceived(count);
+        }
+        if (count >= 0 && addrlen != null) {
+            addrlen.setInt(0, 0); // a connection does not tell where the data is from
+        }
+        return count;
+    }
+
+    /**
+     * TCP has no control messages.
+     */
+    @Override
+    protected int sendWithControl(byte[] data, byte[] control, boolean dontWait, Pointer dest_addr, int addrlen) {
+        return -UnixEmulator.EINVAL;
+    }
+
+    @Override
+    public boolean canRead() {
+        return channel.canRead();
+    }
+
+    @Override
+    protected boolean canRead(int count) {
+        return channel.canRead(count);
+    }
+
+    @Override
+    public int getPollEvents() {
+        return channel.inOneLook(super::getPollEvents);
+    }
+
+    @Override
+    protected boolean hasInput() {
+        return channel.isListening() ? channel.hasConnection() : channel.available() > 0 || channel.hasError();
+    }
+
+    @Override
+    protected int available() {
+        return channel.available();
+    }
+
+    @Override
+    public boolean hasInput(long lowWaterMark) {
+        return canRead((int) Math.min(lowWaterMark, getReceiveBufferSize()));
+    }
+
+    @Override
+    public long getInputSize() {
+        if (channel.isListening()) {
+            return channel.hasConnection() ? 1 : 0; // the host does not tell of more
+        }
+        return super.getInputSize();
+    }
+
+    @Override
+    public int getPendingError() {
+        return channel.getError();
+    }
+
+    @Override
+    public long getTotalInput() {
+        return channel.getTotalInput();
+    }
+
+    @Override
+    public long getTotalSpace() {
+        return channel.getTotalSpace();
+    }
+
+    @Override
+    protected boolean hasSpace() {
+        return channel.isConnected() && channel.hasSpace();
+    }
+
+    @Override
+    protected boolean isInputEnded() {
+        return channel.isInputEnded();
+    }
+
+    @Override
+    protected boolean isOutputEnded() {
+        return channel.isOutputEnded();
+    }
+
+    @Override
+    protected void endInput() {
+        channel.endInput();
+    }
+
+    @Override
+    protected void endOutput() {
+        channel.endOutput();
+    }
+
+    @Override
+    protected int takeError() {
+        return channel.takeError();
+    }
+
+    @Override
+    protected <V> void setHostOption(SocketOption<V> option, V value) throws IOException {
+        if (option != StandardSocketOptions.SO_BROADCAST) {
+            channel.setOption(option, value);
+        }
     }
 
     @Override
     public String toString() {
-        return socket.toString();
+        return channel.toString();
     }
 
-    @Override
-    public int getattrlist(AttrList attrList, Pointer attrBuf, int attrBufSize) {
-        throw new UnsupportedOperationException();
-    }
-
-    @Override
-    public int getdirentries64(Pointer buf, int bufSize) {
-        throw new UnsupportedOperationException();
-    }
 }

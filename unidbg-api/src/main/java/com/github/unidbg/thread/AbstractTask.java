@@ -1,6 +1,7 @@
 package com.github.unidbg.thread;
 
 import com.github.unidbg.Emulator;
+import com.github.unidbg.signal.AlternateStack;
 import com.github.unidbg.signal.SigSet;
 import com.github.unidbg.signal.SignalTask;
 
@@ -39,6 +40,18 @@ abstract class AbstractTask extends BaseTask implements Task {
         this.sigPendingSet = sigPendingSet;
     }
 
+    private AlternateStack alternateStack;
+
+    @Override
+    public AlternateStack getAlternateStack() {
+        return alternateStack;
+    }
+
+    @Override
+    public void setAlternateStack(AlternateStack alternateStack) {
+        this.alternateStack = alternateStack;
+    }
+
     @Override
     public int getId() {
         return id;
@@ -48,9 +61,10 @@ abstract class AbstractTask extends BaseTask implements Task {
 
     @Override
     public final void addSignalTask(SignalTask task) {
+        RunnableTask interrupted = signalTaskList.isEmpty() ? this : signalTaskList.get(signalTaskList.size() - 1);
         signalTaskList.add(task);
 
-        Waiter waiter = getWaiter();
+        Waiter waiter = interrupted.getWaiter();
         if (waiter != null) {
             waiter.onSignal(task);
         }
@@ -63,7 +77,28 @@ abstract class AbstractTask extends BaseTask implements Task {
 
     @Override
     public List<SignalTask> getSignalTaskList() {
-        return signalTaskList.isEmpty() ? Collections.<SignalTask>emptyList() : new ArrayList<>(signalTaskList);
+        return signalTaskList.isEmpty() ? Collections.emptyList() : new ArrayList<>(signalTaskList);
+    }
+
+    private int suspensions;
+
+    @Override
+    public final void suspend() {
+        suspensions++;
+    }
+
+    @Override
+    public final boolean resume() {
+        if (suspensions == 0) {
+            return false;
+        }
+        suspensions--;
+        return true;
+    }
+
+    @Override
+    public final int getSuspensions() {
+        return suspensions;
     }
 
     @Override
@@ -75,7 +110,7 @@ abstract class AbstractTask extends BaseTask implements Task {
     protected final String getStatus() {
         if (isFinish()) {
             return "Finished";
-        } else if (canDispatch()) {
+        } else if (suspensions == 0 && canDispatch()) {
             return "Runnable";
         } else {
             return "Paused";

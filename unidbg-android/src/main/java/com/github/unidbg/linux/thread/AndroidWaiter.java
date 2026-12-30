@@ -9,4 +9,5 @@ public abstract class AndroidWaiter extends AbstractWaiter implements Waiter {
     @Override
     public void onContinueRun(Emulator<?> emulator) {
     }
+
 }

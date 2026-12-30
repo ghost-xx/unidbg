@@ -147,7 +147,10 @@ public class MachO extends KaitaiStruct {
         MAIN(0x80000028L),
         DYLD_EXPORTS_TRIE(0x80000033L),
         DYLD_CHAINED_FIXUPS(0x80000034L),
-        DYLD_FILESET_ENTRY(0x80000035L);
+        DYLD_FILESET_ENTRY(0x80000035L),
+        FUNCTION_VARIANTS(0x37L),
+        FUNCTION_VARIANT_FIXUPS(0x38L),
+        LAZY_LOAD_DYLIB_INFO(0x3aL);
 
         private final long id;
         LoadCommandType(long id) { this.id = id; }
@@ -3566,11 +3569,23 @@ public class MachO extends KaitaiStruct {
             this.timestamp = this._io.readU4le();
             this.currentVersion = this._io.readU4le();
             this.compatibilityVersion = this._io.readU4le();
-            long off = this.nameOffset - 24;
-            assert off >= 0;
-            this._io.readBytes(off);
+            if (this.nameOffset == 28 && this.timestamp == USE_COMMAND) {
+                this.flags = this._io.readU4le();
+            } else {
+                long off = this.nameOffset - 24;
+                assert off >= 0;
+                this._io.readBytes(off);
+            }
             this.name = new String(this._io.readBytesTerm((byte) 0, false, true, true), StandardCharsets.UTF_8);
         }
+        /** In the place of the timestamp of a dylib_use_command, which has flags in addition. */
+        private static final long USE_COMMAND = 0x1a741800;
+        private static final int DYLIB_USE_DELAYED_INIT = 8;
+        private long flags;
+        /**
+         * @return whether this use of the library does not initialize it yet: who needs it calls dlopen before
+         */
+        public boolean isInitializedLater() { return (flags & DYLIB_USE_DELAYED_INIT) != 0; }
         private long nameOffset;
         private long timestamp;
         private long currentVersion;
@@ -4002,6 +4017,12 @@ public class MachO extends KaitaiStruct {
                         this.body = new LinkeditDataCommand(_io__raw_body, this, _root);
                         break;
                     }
+                    case LAZY_LOAD_DYLIB_INFO: {
+                        this._raw_body = this._io.readBytes((size() - 8));
+                        KaitaiStream _io__raw_body = new ByteBufferKaitaiStream(_raw_body);
+                        this.body = new LinkeditDataCommand(_io__raw_body, this, _root);
+                        break;
+                    }
                     case LAZY_LOAD_DYLIB: {
                         this._raw_body = this._io.readBytes((size() - 8));
                         KaitaiStream _io__raw_body = new ByteBufferKaitaiStream(_raw_body);
@@ -4202,10 +4223,9 @@ public class MachO extends KaitaiStruct {
             public MachO.SymtabCommand _parent() { return _parent; }
         }
         private ArrayList<Nlist> symbols;
-        public ArrayList<Nlist> symbols() {
+        public ArrayList<Nlist> symbols(KaitaiStream io) {
             if (this.symbols != null)
                 return this.symbols;
-            KaitaiStream io = _root._io();
             long _pos = io.pos();
             io.seek(symOff());
             this.symbols = new ArrayList<Nlist>();

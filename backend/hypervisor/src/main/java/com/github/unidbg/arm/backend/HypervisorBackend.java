@@ -6,51 +6,106 @@ import com.github.unidbg.arm.ARMEmulator;
 import com.github.unidbg.arm.backend.hypervisor.Hypervisor;
 import com.github.unidbg.arm.backend.hypervisor.HypervisorCallback;
 import com.github.unidbg.arm.backend.hypervisor.HypervisorException;
-import com.github.unidbg.pointer.UnidbgPointer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import unicorn.Arm64Const;
 import unicorn.UnicornConst;
 
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.Objects;
+import java.util.ArrayList;
+import java.util.List;
 
 public abstract class HypervisorBackend extends FastBackend implements Backend, HypervisorCallback {
 
     private static final Logger log = LoggerFactory.getLogger(HypervisorBackend.class);
 
     protected final Hypervisor hypervisor;
-    private final int pageSize;
+    /**
+     * The pages of the guest. Those of Hypervisor.framework, 16 KB on a Mac, only give them their memory.
+     */
+    protected final Stage1PageTables tables;
+    private KernelPages kernelPages = KernelPages.NONE;
+    private final List<LateFile> files = new ArrayList<>();
 
     protected HypervisorBackend(Emulator<?> emulator, Hypervisor hypervisor) throws BackendException {
         super(emulator);
         this.hypervisor = hypervisor;
-        this.pageSize = HypervisorFactory.getPageSize();
         try {
             this.hypervisor.setHypervisorCallback(this);
         } catch (HypervisorException e) {
             throw new BackendException(e);
         }
+        // From the first mem_map on, which comes before onInitialize
+        this.tables = new Stage1PageTables(new Stage1PageTables.HostMemory() {
+            @Override
+            public void map(long address, long size, long hostAddress) {
+                hypervisor.mem_map(address, size, hostAddress);
+            }
+            @Override
+            public void mapLate(long address, long size) {
+                hypervisor.mem_map_late(address, size, files.size());
+            }
+            @Override
+            public void unmap(long address, long size) {
+                hypervisor.mem_unmap(address, size);
+            }
+            @Override
+            public void setPhysicalAddress(long address, long size, long physicalAddress) {
+                hypervisor.set_physical_address(address, size, physicalAddress);
+            }
+            @Override
+            public void write(long address, byte[] bytes) {
+                hypervisor.host_write(address, bytes);
+            }
+            @Override
+            public void invalidateTlb() {
+                hypervisor.invalidate_tlb();
+            }
+        }, HypervisorFactory.getPageSize(), Hypervisor.STAGE1_TABLES);
     }
 
+    /**
+     * Memory only EL1 reaches, by whole pages of the host.
+     */
+    protected final void mapEl1(long address, long size, boolean code) {
+        hypervisor.mem_map(address, size, 0);
+        tables.mapEl1(address, size, code);
+    }
+
+    /**
+     * The vector page: the vectors, the code that invalidates the TLB, and the native step ring handler from 0x800 on.
+     */
     @Override
     public void onInitialize() {
         super.onInitialize();
 
-        mem_map(Hypervisor.REG_VBAR_EL1, getPageSize(), UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_EXEC);
-        ByteBuffer buffer = ByteBuffer.allocate(getPageSize());
+        int size = HypervisorFactory.getPageSize();
+        mapEl1(Hypervisor.REG_VBAR_EL1, size, true);
+        ByteBuffer buffer = ByteBuffer.allocate(size);
         buffer.order(ByteOrder.LITTLE_ENDIAN);
         while (buffer.hasRemaining()) {
             if (buffer.position() == 0x400) {
-                buffer.putInt(0xd4000002); // hvc #0
+                // Not hvc #0: that is an SMCCC call, and the host answers some function ids in w0 itself instead of
+                // exiting, so an svc or a step taken with such a value in x0 never reached unidbg and came back with
+                // x0 = 0xffffffff (seen on macOS 27.2 with w0 = 0xc11cc271). SMCCC calls use immediate 0 only.
+                buffer.putInt(0xd4000022); // hvc #1
+                buffer.putInt(0xd69f03e0); // eret
+                continue;
+            }
+            if (buffer.position() == Hypervisor.TLB_INVALIDATION) {
+                buffer.putInt(0xd5033a9f); // dsb ishst
+                buffer.putInt(0xd508831f); // tlbi vmalle1is
+                buffer.putInt(0xd5033b9f); // dsb ish
+                buffer.putInt(0xd5033fdf); // isb
                 buffer.putInt(0xd69f03e0); // eret
                 continue;
             }
             buffer.putInt(0xd4201100); // brk #0x88
         }
-        UnidbgPointer ptr = Objects.requireNonNull(UnidbgPointer.pointer(emulator, Hypervisor.REG_VBAR_EL1));
-        ptr.write(buffer.array());
+        hypervisor.host_write(Hypervisor.REG_VBAR_EL1, buffer.array());
+        hypervisor.invalidate_code(Hypervisor.REG_VBAR_EL1, size);
     }
 
     @Override
@@ -85,29 +140,105 @@ public abstract class HypervisorBackend extends FastBackend implements Backend, 
 
     @Override
     public byte[] mem_read(long address, long size) throws BackendException {
+        if (KernelPages.contain(address)) {
+            return kernelPages.read(address, size);
+        }
         if (size < 0 || size > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("invalid size: " + size);
         }
         try {
             return hypervisor.mem_read(address, (int) size);
         } catch (HypervisorException e) {
-            throw new BackendException(e);
+            throw new MemoryAccessException("mem_read", address, size, e);
         }
     }
 
     @Override
-    public void mem_write(long address, byte[] bytes) throws BackendException {
+    public long mem_read_value(long address, int size) throws BackendException {
+        if (size != 1 && size != 2 && size != 4 && size != 8) {
+            throw new IllegalArgumentException("Invalid scalar size: " + size);
+        }
+        if (KernelPages.contain(address)) {
+            return super.mem_read_value(address, size);
+        }
+        try {
+            return hypervisor.mem_read_value(address, size);
+        } catch (HypervisorException e) {
+            throw new MemoryAccessException("mem_read", address, size, e);
+        }
+    }
+
+    @Override
+    protected void writeMemory(long address, byte[] bytes) throws BackendException {
+        if (KernelPages.contain(address)) {
+            kernelPages.write(address, bytes);
+            return;
+        }
         try {
             hypervisor.mem_write(address, bytes);
+        } catch (HypervisorException e) {
+            throw new MemoryAccessException("mem_write", address, bytes.length, e);
+        }
+    }
+
+    @Override
+    protected void invalidateCode(long address, int size) {
+        hypervisor.invalidate_code(address, size);
+    }
+
+    @Override
+    public void mem_map(long address, long size, int perms) throws BackendException {
+        if (KernelPages.contain(address)) {
+            if (kernelPages != KernelPages.NONE) {
+                throw new BackendException("Pages of the kernel mapped already: address=0x" + Long.toHexString(address));
+            }
+            kernelPages = new KernelPages(address, size);
+            hypervisor.set_kernel_pages(address, kernelPages.getMemory());
+            return;
+        }
+        try {
+            tables.map(address, size, perms);
+            hypervisor.set_page_perms(address, size, perms);
+        } catch (HypervisorException e) {
+            throw new BackendException(e);
+        }
+    }
+
+    /**
+     * The guest never gets the pages of the file themselves: macOS panics when one of them is of a file whose code the host runs, such
+     * as the dyld shared cache of its own system (VIOLATION_ILLEGAL_MAPPING_TYPE of the SPTM, macOS 27.2).
+     */
+    @Override
+    public void mem_map_file(long address, long size, int perms, File file, long offset, FileChanges changes) throws BackendException {
+        LateFile late = new LateFile(file, offset, address, size, changes);
+        files.add(late);
+        try {
+            long[] hostPages = tables.mapLate(address, size, perms);
+            hypervisor.set_page_perms(address, size, perms);
+            long end = address + size;
+            if (address < hostPages[0]) {
+                mem_write(address, late.read(address, Math.min(hostPages[0], end)));
+            }
+            if (hostPages[1] < end) {
+                mem_write(hostPages[1], late.read(hostPages[1], end));
+            }
         } catch (HypervisorException e) {
             throw new BackendException(e);
         }
     }
 
     @Override
-    public void mem_map(long address, long size, int perms) throws BackendException {
+    public void onFirstUse(int file, long address) {
+        LateFile late = files.get(file - 1);
+        long begin = address & -LateFile.BLOCK_SIZE;
+        hypervisor.mem_fill(begin, late.read(begin, begin + LateFile.BLOCK_SIZE), file);
+    }
+
+    @Override
+    protected void mapHostMemory(long address, long size, int perms, long hostAddress, boolean shared) {
         try {
-            hypervisor.mem_map(address, size, perms);
+            tables.map(address, size, perms, hostAddress, shared);
+            hypervisor.set_page_perms(address, size, perms);
         } catch (HypervisorException e) {
             throw new BackendException(e);
         }
@@ -116,7 +247,8 @@ public abstract class HypervisorBackend extends FastBackend implements Backend, 
     @Override
     public void mem_protect(long address, long size, int perms) throws BackendException {
         try {
-            hypervisor.mem_protect(address, size, perms);
+            tables.protect(address, size, perms);
+            hypervisor.set_page_perms(address, size, perms);
         } catch (HypervisorException e) {
             throw new BackendException(e);
         }
@@ -125,7 +257,8 @@ public abstract class HypervisorBackend extends FastBackend implements Backend, 
     @Override
     public void mem_unmap(long address, long size) throws BackendException {
         try {
-            hypervisor.mem_unmap(address, size);
+            tables.unmap(address, size);
+            hypervisor.set_page_perms(address, size, Hypervisor.NOT_MAPPED);
         } catch (HypervisorException e) {
             throw new BackendException(e);
         }
@@ -141,20 +274,21 @@ public abstract class HypervisorBackend extends FastBackend implements Backend, 
             this.type = type;
             this.user = user;
         }
-        public void notifyDataAbort(boolean isWrite, int size, long address) {
-            if (isWrite) {
-                if ((type & UnicornConst.UC_HOOK_MEM_WRITE_UNMAPPED) != 0) {
-                    callback.hook(HypervisorBackend.this, address, size, 0L, user, EventMemHook.UnmappedType.Write);
-                }
-            } else {
-                if ((type & UnicornConst.UC_HOOK_MEM_READ_UNMAPPED) != 0) {
-                    callback.hook(HypervisorBackend.this, address, size, 0L, user, EventMemHook.UnmappedType.Read);
-                }
+        public void notify(EventMemHook.UnmappedType unmappedType, long address, int size, long value) {
+            int hookType;
+            switch (unmappedType) {
+                case Read:
+                    hookType = UnicornConst.UC_HOOK_MEM_READ_UNMAPPED;
+                    break;
+                case Write:
+                    hookType = UnicornConst.UC_HOOK_MEM_WRITE_UNMAPPED;
+                    break;
+                default:
+                    hookType = UnicornConst.UC_HOOK_MEM_FETCH_UNMAPPED;
+                    break;
             }
-        }
-        public void notifyInsnAbort(long address) {
-            if ((type & UnicornConst.UC_HOOK_MEM_FETCH_UNMAPPED) != 0) {
-                callback.hook(HypervisorBackend.this, address, 4, 0L, user, EventMemHook.UnmappedType.Fetch);
+            if ((type & hookType) != 0) {
+                callback.hook(HypervisorBackend.this, address, size, value, user, unmappedType);
             }
         }
     }
@@ -210,17 +344,33 @@ public abstract class HypervisorBackend extends FastBackend implements Backend, 
 
     protected long until;
 
+    protected void onRunStart() {
+    }
+
     @Override
     public final synchronized void emu_start(long begin, long until, long timeout, long count) throws BackendException {
         if (log.isDebugEnabled()) {
             log.debug("emu_start begin=0x{}, until=0x{}, timeout={}, count={}", Long.toHexString(begin), Long.toHexString(until), timeout, count);
         }
         this.until = until + INS_SIZE;
+        onRunStart();
         try {
-            hypervisor.emu_start(begin);
+            interrupted = hypervisor.emu_start(begin);
         } catch (HypervisorException e) {
             throw new BackendException(e);
         }
+    }
+
+    private boolean interrupted;
+
+    @Override
+    public void emu_interrupt() {
+        hypervisor.emu_interrupt();
+    }
+
+    @Override
+    public boolean isInterrupted() {
+        return interrupted;
     }
 
     @Override
@@ -235,11 +385,8 @@ public abstract class HypervisorBackend extends FastBackend implements Backend, 
     @Override
     public void destroy() throws BackendException {
         IOUtils.close(hypervisor);
-    }
-
-    @Override
-    public int getPageSize() {
-        return pageSize;
+        files.forEach(IOUtils::close);
+        super.destroy();
     }
 
     @Override

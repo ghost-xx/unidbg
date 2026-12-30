@@ -5,10 +5,13 @@ import com.github.unidbg.linux.android.dvm.DvmObject;
 import com.github.unidbg.linux.android.dvm.StringObject;
 import com.github.unidbg.linux.android.dvm.VM;
 import com.github.unidbg.linux.android.dvm.array.ArrayObject;
+import com.github.unidbg.linux.android.dvm.array.BooleanArray;
 import com.github.unidbg.linux.android.dvm.array.ByteArray;
+import com.github.unidbg.linux.android.dvm.array.CharArray;
 import com.github.unidbg.linux.android.dvm.array.DoubleArray;
 import com.github.unidbg.linux.android.dvm.array.FloatArray;
 import com.github.unidbg.linux.android.dvm.array.IntArray;
+import com.github.unidbg.linux.android.dvm.array.LongArray;
 import com.github.unidbg.linux.android.dvm.array.ShortArray;
 
 public class ProxyDvmObject extends DvmObject<Object> {
@@ -23,16 +26,20 @@ public class ProxyDvmObject extends DvmObject<Object> {
         for (Class<?> cc : clazz.getInterfaces()) {
             interfaces[i++] = getObjectType(vm, cc);
         }
-        return vm.resolveClass(clazz.getName().replace('.', '/'), interfaces);
+        return vm.resolveClass(JavaClasses.getGuestName(clazz), interfaces);
     }
 
     /**
      * mapping java object to dvm object
      */
     public static DvmObject<?> createObject(VM vm, Object value) {
-        if (value == null) {
-            return null;
-        }
+        return value == null ? null : createObject(vm, value, value.getClass());
+    }
+
+    /**
+     * @param type the class that native code sees, unless it is a string, an array or a class
+     */
+    static DvmObject<?> createObject(VM vm, Object value, Class<?> type) {
         if (value instanceof Class<?>) {
             return getObjectType(vm, (Class<?>) value);
         }
@@ -40,14 +47,23 @@ public class ProxyDvmObject extends DvmObject<Object> {
             return (DvmObject<?>) value;
         }
 
+        if (value instanceof boolean[]) {
+            return new BooleanArray(vm, (boolean[]) value);
+        }
         if (value instanceof byte[]) {
             return new ByteArray(vm, (byte[]) value);
+        }
+        if (value instanceof char[]) {
+            return new CharArray(vm, (char[]) value);
         }
         if (value instanceof short[]) {
             return new ShortArray(vm, (short[]) value);
         }
         if (value instanceof int[]) {
             return new IntArray(vm, (int[]) value);
+        }
+        if (value instanceof long[]) {
+            return new LongArray(vm, (long[]) value);
         }
         if (value instanceof float[]) {
             return new FloatArray(vm, (float[]) value);
@@ -60,22 +76,19 @@ public class ProxyDvmObject extends DvmObject<Object> {
         }
         Class<?> clazz = value.getClass();
         if (clazz.isArray()) {
-            if (clazz.getComponentType().isPrimitive()) {
-                throw new UnsupportedOperationException(String.valueOf(value));
-            }
             Object[] array = (Object[]) value;
             DvmObject<?>[] dvmArray = new DvmObject[array.length];
             for (int i = 0; i < array.length; i++) {
                 dvmArray[i] = createObject(vm, array[i]);
             }
-            return new ArrayObject(dvmArray);
+            return ArrayObject.newObjectArray(getObjectType(vm, clazz.getComponentType()), dvmArray);
         }
 
-        return new ProxyDvmObject(vm, value);
+        return new ProxyDvmObject(getObjectType(vm, type), value);
     }
 
-    private ProxyDvmObject(VM vm, Object value) {
-        super(getObjectType(vm, value.getClass()), value);
+    private ProxyDvmObject(DvmClass objectType, Object value) {
+        super(objectType, value);
     }
 
 }

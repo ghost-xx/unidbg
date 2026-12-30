@@ -6,22 +6,27 @@ import com.github.unidbg.LibraryResolver;
 import com.github.unidbg.Module;
 import com.github.unidbg.ModuleListener;
 import com.github.unidbg.arm.ARM;
-import com.github.unidbg.arm.ARMEmulator;
 import com.github.unidbg.arm.backend.Backend;
+import com.github.unidbg.arm.backend.Stage1PageTables;
+import com.github.unidbg.file.FileIO;
 import com.github.unidbg.file.NewFileIO;
 import com.github.unidbg.hook.HookListener;
 import com.github.unidbg.memory.MMapListener;
 import com.github.unidbg.memory.Memory;
 import com.github.unidbg.memory.MemoryMap;
+import com.github.unidbg.memory.SvcMemory;
 import com.github.unidbg.pointer.UnidbgPointer;
 import com.github.unidbg.thread.BaseTask;
+import com.github.unidbg.unix.SharedMappings;
 import com.github.unidbg.unix.UnixEmulator;
 import com.github.unidbg.unix.UnixSyscallHandler;
+import com.github.unidbg.unix.file.SharedFile;
 import com.sun.jna.Pointer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import unicorn.Arm64Const;
 import unicorn.ArmConst;
+import unicorn.UnicornConst;
 
 import java.io.DataOutput;
 import java.io.File;
@@ -32,9 +37,13 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.TreeMap;
+import java.util.function.IntSupplier;
+import java.util.function.UnaryOperator;
 
 public abstract class AbstractLoader<T extends NewFileIO> implements Memory, Loader {
 
@@ -46,7 +55,11 @@ public abstract class AbstractLoader<T extends NewFileIO> implements Memory, Loa
 
     protected long sp;
     protected long mmapBaseAddress;
-    protected final Map<Long, MemoryMap> memoryMap = new TreeMap<>();
+    /**
+     * By their addresses, no two of them with memory in common.
+     */
+    protected final NavigableMap<Long, MemoryMap> memoryMap = new TreeMap<>();
+    private final NavigableMap<Long, MemoryMap> stackMaps = new TreeMap<>();
 
     protected Boolean[] threadStackMap = new Boolean[Memory.MAX_THREADS];
 
@@ -76,8 +89,8 @@ public abstract class AbstractLoader<T extends NewFileIO> implements Memory, Loa
         if(!threadStackMap[index]) {
             throw new UnsupportedOperationException("Your ThreadStackIndex doesn't exist, it must come from allocateThreadIndex(), index = " + index);
         }
-        long threadStackBase = Memory.STACK_BASE - (long) Memory.STACK_SIZE_OF_MAIN_PAGE * emulator.getPageAlign();
-        long address = threadStackBase - (long) BaseTask.THREAD_STACK_PAGE * index * emulator.getPageAlign();
+        long threadStackBase = Memory.STACK_BASE - (long) Memory.STACK_SIZE_OF_MAIN_PAGE * emulator.getPageSize();
+        long address = threadStackBase - (long) BaseTask.THREAD_STACK_PAGE * index * emulator.getPageSize();
         if (log.isDebugEnabled()) {
             log.debug("allocateThreadStackAddress=0x{}", Long.toHexString(address));
         }
@@ -115,24 +128,66 @@ public abstract class AbstractLoader<T extends NewFileIO> implements Memory, Loa
         return memoryMap.values();
     }
 
+    /**
+     * @return what the current process has mapped, also what the guest did not map itself, sorted by address. Not what belongs to Java
+     */
+    public List<MemoryMap> getLayout() {
+        List<MemoryMap> layout = new ArrayList<>(memoryMap.values());
+        layout.addAll(getStackMaps());
+        layout.sort(Comparator.comparingLong(map -> map.base));
+        return layout;
+    }
+
+    /**
+     * Called when a process with other memory is to be current than now, or when the current one makes a child, which gets a copy.
+     *
+     * @return gives the loader back what it knows of the memory of the current process
+     */
+    public Runnable saveMemory() {
+        Map<Long, MemoryMap> maps = new TreeMap<>(memoryMap), stack = new TreeMap<>(stackMaps);
+        Boolean[] threadStacks = threadStackMap.clone();
+        long mmapBaseAddress = this.mmapBaseAddress, sp = this.sp;
+        Runnable files = syscallHandler.getSharedMappings().save();
+        return () -> {
+            memoryMap.clear();
+            memoryMap.putAll(maps);
+            stackMaps.clear();
+            stackMaps.putAll(stack);
+            threadStackMap = threadStacks.clone();
+            this.mmapBaseAddress = mmapBaseAddress;
+            this.sp = sp;
+            files.run();
+        };
+    }
+
+    /**
+     * Call before the current process unmaps memory, or makes some writable.
+     */
+    protected final void beforeChange(long from, long to) {
+        emulator.getThreadDispatcher().getProcesses().beforeChange(from, to);
+    }
+
     @Override
     public final UnidbgPointer mmap(int length, int prot) {
-        int aligned = (int) ARM.alignSize(length, emulator.getPageAlign());
+        int aligned = (int) ARM.alignSize(length, emulator.getPageSize());
         long addr = mmap2(0, aligned, prot, 0, -1, 0);
+        if (addr < 0) {
+            throw new IllegalStateException("mmap failed: length=0x" + Integer.toHexString(length) + ", errno=" + -addr);
+        }
         UnidbgPointer pointer = UnidbgPointer.pointer(emulator, addr);
         assert pointer != null;
         return pointer.setSize(aligned);
     }
 
-//    private static final int MAP_SHARED =	0x01;		/* Share changes */
-//    private static final int MAP_PRIVATE =	0x02;		/* Changes are private */
-//    private static final int MAP_TYPE =	0x0f;		/* Mask for type of mapping */
-//    private static final int MAP_FIXED =	0x10;		/* Interpret addr exactly */
-//    private static final int MAP_ANONYMOUS =	0x20;		/* don't use a file */
-
+    /**
+     * @return the address, which {@link #hasAddresses} has to look at
+     */
     protected final long allocateMapAddress(long mask, long length) {
         Map.Entry<Long, MemoryMap> lastEntry = null;
         for (Map.Entry<Long, MemoryMap> entry : memoryMap.entrySet()) {
+            if (entry.getKey() >= mmapBaseAddress) {
+                break; // mapped at a fixed address: the gap below it is what the base moves through
+            }
             if (lastEntry == null) {
                 lastEntry = entry;
             } else {
@@ -154,150 +209,233 @@ public abstract class AbstractLoader<T extends NewFileIO> implements Memory, Loa
             }
         }
 
-        long addr = mmapBaseAddress;
-        while ((addr & mask) != 0) {
-            addr += emulator.getPageAlign();
+        long addr = findMapAddress(mmapBaseAddress, mask, length);
+        if (mmapBaseAddress < STACK_BASE && addr + length > STACK_BASE - stackSize) {
+            return findMapAddress(HIGH_MMAP_BASE, mask, length); // as many gigabytes at once as there are not below the stack
         }
         setMMapBaseAddress(addr + length);
         return addr;
     }
 
+    /**
+     * Where the addresses of 32-bit code end.
+     */
+    private static final long HIGH_MMAP_BASE = 0x100000000L;
+
+    /**
+     * Where those of the hypervisor and KVM backends end.
+     */
+    private static final long HIGH_MMAP_END = Stage1PageTables.ALIASES;
+
+    /**
+     * @return whether the guest has these addresses, which are beyond the end only when the base was set there
+     */
+    protected final boolean hasAddresses(long address, long length) {
+        long end = emulator.is64Bit() ? HIGH_MMAP_END : HIGH_MMAP_BASE;
+        return mmapBaseAddress >= end || length <= end - address;
+    }
+
+    /**
+     * @return whether anything is mapped in the range, or in part of it
+     */
+    protected final boolean isMapped(long start, long size) {
+        return !findMaps(memoryMap, start, start + size).isEmpty();
+    }
+
+    /**
+     * Looks only at the mappings from the last one that begins before the range on: programs that change the protection of their
+     * memory do so thousands of times, with a thousand mappings.
+     *
+     * @return those that have memory in the range, sorted by address
+     */
+    private static List<MemoryMap> findMaps(NavigableMap<Long, MemoryMap> maps, long begin, long end) {
+        List<MemoryMap> found = new ArrayList<>();
+        Long first = maps.floorKey(begin);
+        for (MemoryMap map : maps.tailMap(first == null ? begin : first, true).values()) {
+            if (map.base >= end) {
+                break;
+            }
+            if (begin < Math.min(end, map.base + map.size)) {
+                found.add(map);
+            }
+        }
+        return found;
+    }
+
+    /**
+     * @return whether the guest can have the range: it has nothing there yet, nor has Java
+     */
+    protected final boolean isFree(long start, long size) {
+        SvcMemory svcMemory = emulator.getSvcMemory();
+        return hasAddresses(start, size) && !overlaps(start, size, svcMemory.getBase(), svcMemory.getSize()) && !overlaps(start, size, emulator.getReturnAddress(), emulator.getPageSize()) &&
+                getLayout().stream().noneMatch(map -> overlaps(start, size, map.base, map.size));
+    }
+
+    private static boolean overlaps(long start, long size, long otherStart, long otherSize) {
+        return start < otherStart + otherSize && start + size > otherStart;
+    }
+
+    /**
+     * @return the first address from the base on where so much is free
+     */
+    protected final long findMapAddress(long base, long mask, long length) {
+        long addr = alignMapAddress(base, mask);
+        for (MemoryMap map : memoryMap.values()) {
+            if (overlaps(addr, length, map.base, map.size)) {
+                addr = alignMapAddress(map.base + map.size, mask);
+            }
+        }
+        return addr;
+    }
+
+    private long alignMapAddress(long addr, long mask) {
+        while ((addr & mask) != 0) {
+            addr += emulator.getPageSize();
+        }
+        return addr;
+    }
+
+    /**
+     * @param aligned length of whole pages
+     * @param shared  whether it is mapped with MAP_SHARED
+     * @return 0, or a negative errno
+     */
+    protected final int mapFile(FileIO file, long addr, long aligned, int prot, long offset, long length, boolean shared) {
+        SharedMappings sharedMappings = syscallHandler.getSharedMappings();
+        sharedMappings.writeToFile(emulator, file);
+        int size = Math.toIntExact(aligned);
+        IntSupplier map = () -> {
+            try {
+                return (int) Math.min(0, file.mmap2(emulator, addr, size, prot, offset, Math.toIntExact(length)));
+            } catch (IOException e) {
+                throw new IllegalStateException("map " + file, e);
+            }
+        };
+        return shared ? sharedMappings.map(emulator, file, offset, addr, size, prot, map) : map.getAsInt();
+    }
+
+    /**
+     * @return 0, or a negative errno
+     */
+    protected static int checkMapping(FileIO file, int prot, boolean shared) {
+        return file instanceof SharedFile ? ((SharedFile) file).checkMapping(shared && (prot & UnicornConst.UC_PROT_WRITE) != 0) : 0;
+    }
+
     @Override
-    public final int munmap(long start, int length) {
-        int aligned = (int) ARM.alignSize(length, emulator.getPageAlign());
-        backend.mem_unmap(start, aligned);
-        if (mMapListener != null) {
-            mMapListener.onUnmap(start, aligned);
-        }
-        MemoryMap removed = memoryMap.remove(start);
-
-        if (removed == null) {
-            MemoryMap segment = findMemoryMap(start, aligned);
-            if (start + aligned < segment.base + segment.size) {
-                long newSize = segment.base + segment.size - start - aligned;
-                if (log.isDebugEnabled()) {
-                    log.debug("munmap aligned=0x{}, start=0x{}, base=0x{}, newSize={}", Long.toHexString(aligned), Long.toHexString(start), Long.toHexString(start + aligned), newSize);
+    public final int munmap(long start, long length) {
+        long end = start + ARM.alignSize(length, emulator.getPageSize());
+        int prot = 0;
+        boolean unmapped = false;
+        // The range may lie over several mappings, as mprotect splits them, and over holes between them
+        for (MemoryMap map : findMaps(memoryMap, start, end)) {
+            long mapEnd = map.base + map.size;
+            long from = Math.max(start, map.base);
+            long to = Math.min(end, mapEnd);
+            syscallHandler.getSharedMappings().unmap(from, to, () -> {
+                if (!map.reserved) {
+                    beforeChange(from, to);
+                    backend.mem_unmap(from, to - from);
                 }
-                if (memoryMap.put(start + aligned, new MemoryMap(start + aligned, newSize, segment.prot)) != null) {
-                    log.warn("munmap replace exists memory map addr=0x{}", Long.toHexString(start + aligned));
-                }
+            });
+            if (mMapListener != null) {
+                mMapListener.onUnmap(from, to - from);
             }
-            if (memoryMap.put(segment.base, new MemoryMap(segment.base, start - segment.base, segment.prot)) == null) {
-                log.warn("munmap replace failed warning: addr=0x{}", Long.toHexString(segment.base));
+            memoryMap.remove(map.base);
+            if (map.base < from) {
+                memoryMap.put(map.base, map.part(map.base, from - map.base, map.prot));
+            }
+            if (to < mapEnd) {
+                memoryMap.put(to, map.part(to, mapEnd - to, map.prot));
+            }
+            if (!unmapped) {
+                // mremap, which maps the range again with it, refuses one of different protections before unmapping it
+                prot = map.prot;
+                unmapped = true;
             }
             if (log.isDebugEnabled()) {
-                log.debug("munmap aligned=0x{}, start=0x{}, base=0x{}, size={}", Long.toHexString(aligned), Long.toHexString(start), Long.toHexString(segment.base), start - segment.base);
+                log.debug("munmap 0x{}-0x{} of {}", Long.toHexString(from), Long.toHexString(to), map);
             }
-            return segment.prot;
         }
-
-        if(removed.size != aligned) {
-            if (aligned >= removed.size) {
-                if (log.isDebugEnabled()) {
-                    log.debug("munmap removed=0x{}, aligned=0x{}, start=0x{}", Long.toHexString(removed.size), Long.toHexString(aligned), Long.toHexString(start));
-                }
-                long address = start + removed.size;
-                long size = aligned - removed.size;
-                while (size != 0) {
-                    MemoryMap remove = memoryMap.remove(address);
-                    if (remove == null) {
-                        log.warn("munmap failed to find adjacent region at address=0x{}", Long.toHexString(address));
-                        break;
-                    }
-                    if (removed.prot != remove.prot) {
-                        log.warn("munmap prot mismatch: removed.prot={}, remove.prot={}, address=0x{}", removed.prot,
-                                remove.prot, Long.toHexString(address));
-                    }
-                    if (remove.size > size) {
-                        long retainedBase = address + size;
-                        long retainedSize = remove.size - size;
-                        if (memoryMap.put(retainedBase, new MemoryMap(retainedBase, retainedSize, remove.prot)) != null) {
-                            log.warn("munmap adjacent retained mapping exists at address=0x{}", Long.toHexString(retainedBase));
-                        }
-                        size = 0;
-                        break;
-                    }
-                    address += remove.size;
-                    size -= remove.size;
-                }
-                return removed.prot;
-            }
-
-            if (memoryMap.put(start + aligned, new MemoryMap(start + aligned, removed.size - aligned, removed.prot)) != null) {
-                log.warn("munmap not aligned replace exists memory map addr=0x{}", Long.toHexString(start + aligned));
-            }
-            if (log.isDebugEnabled()) {
-                log.debug("munmap removed=0x{}, aligned=0x{}, base=0x{}, size={}", Long.toHexString(removed.size), Long.toHexString(aligned), Long.toHexString(start + aligned), removed.size - aligned);
-            }
-            return removed.prot;
-        }
-
-        if (log.isDebugEnabled()) {
-            log.debug("munmap aligned=0x{}, start=0x{}, base=0x{}, size={}", Long.toHexString(aligned), Long.toHexString(start), Long.toHexString(removed.base), removed.size);
+        if (!unmapped) {
+            log.warn("munmap of nothing that is mapped: start=0x{}, length=0x{}", Long.toHexString(start), Long.toHexString(length));
         }
         if (memoryMap.isEmpty()) {
             setMMapBaseAddress(MMAP_BASE);
         }
-        return removed.prot;
-    }
-
-    private MemoryMap findMemoryMap(long start, int aligned) {
-        MemoryMap segment = null;
-        for (Map.Entry<Long, MemoryMap> entry : memoryMap.entrySet()) {
-            MemoryMap map = entry.getValue();
-            if (start > entry.getKey() && start < map.base + map.size) {
-                segment = entry.getValue();
-                break;
-            }
-        }
-        if (segment == null || start + aligned > segment.base + segment.size) {
-            throw new IllegalStateException("munmap aligned=0x" + Long.toHexString(aligned) + ", start=0x" + Long.toHexString(start));
-        }
-        return segment;
+        return prot;
     }
 
     @Override
-    public final int mprotect(long address, int length, int prot) {
-        if (address % ARMEmulator.PAGE_ALIGN != 0) {
+    public final int mprotect(long address, long length, int prot) {
+        if (address % emulator.getPageSize() != 0) {
             setErrno(UnixEmulator.EINVAL);
             return -1;
         }
+        if (length == 0) {
+            return 0;
+        }
 
-        int aligned = (int) ARM.alignSize(length, emulator.getPageAlign());
+        long aligned = ARM.alignSize(length, emulator.getPageSize());
         if (mMapListener != null) {
             prot = mMapListener.onProtect(address, aligned, prot);
         }
-        backend.mem_protect(address, aligned, prot);
 
         long protEnd = address + aligned;
-        List<MemoryMap> affected = new ArrayList<>();
-        for (MemoryMap m : memoryMap.values()) {
-            if (address < m.base + m.size && protEnd > m.base) {
-                affected.add(m);
-            }
+        if ((prot & UnicornConst.UC_PROT_WRITE) != 0) {
+            beforeChange(address, protEnd);
         }
-        for (MemoryMap map : affected) {
-            long mapEnd = map.base + map.size;
-            if (address <= map.base && protEnd >= mapEnd) {
-                map.prot = prot;
-            } else if (address <= map.base) {
-                memoryMap.remove(map.base);
-                memoryMap.put(map.base, new MemoryMap(map.base, protEnd - map.base, prot));
-                memoryMap.put(protEnd, new MemoryMap(protEnd, mapEnd - protEnd, map.prot));
-            } else if (protEnd >= mapEnd) {
-                int oldProt = map.prot;
-                memoryMap.remove(map.base);
-                memoryMap.put(map.base, new MemoryMap(map.base, address - map.base, oldProt));
-                memoryMap.put(address, new MemoryMap(address, mapEnd - address, prot));
-            } else {
-                int oldProt = map.prot;
-                memoryMap.remove(map.base);
-                memoryMap.put(map.base, new MemoryMap(map.base, address - map.base, oldProt));
-                memoryMap.put(address, new MemoryMap(address, (long) aligned, prot));
-                memoryMap.put(protEnd, new MemoryMap(protEnd, mapEnd - protEnd, oldProt));
-            }
-        }
+        protectMemory(address, protEnd, prot);
+        final int protection = prot;
+        UnaryOperator<MemoryMap> change = map -> map.part(map.base, map.size, protection);
+        changeMaps(address, protEnd, change);
+        changeMaps(stackMaps, address, protEnd, change);
         return 0;
+    }
+
+    /**
+     * Splits the mappings at both ends of the range.
+     *
+     * @param change what becomes of each mapping, or part of one, in the range
+     * @return how much of the range is mapped
+     */
+    protected final long changeMaps(long begin, long end, UnaryOperator<MemoryMap> change) {
+        return changeMaps(memoryMap, begin, end, change);
+    }
+
+    private static long changeMaps(NavigableMap<Long, MemoryMap> maps, long begin, long end, UnaryOperator<MemoryMap> change) {
+        long size = 0;
+        for (MemoryMap map : findMaps(maps, begin, end)) {
+            long mapEnd = map.base + map.size;
+            long from = Math.max(begin, map.base), to = Math.min(end, mapEnd);
+            if (map.base < from) {
+                maps.put(map.base, map.part(map.base, from - map.base, map.prot));
+            }
+            maps.put(from, change.apply(map.part(from, to - from, map.prot)));
+            if (to < mapEnd) {
+                maps.put(to, map.part(to, mapEnd - to, map.prot));
+            }
+            size += to - from;
+        }
+        return size;
+    }
+
+    private void protectMemory(long address, long end, int prot) {
+        for (MemoryMap map : findMaps(memoryMap, address, end)) {
+            if (!map.reserved) {
+                continue;
+            }
+            long from = Math.max(address, map.base);
+            if (address < from) {
+                backend.mem_protect(address, from - address, prot);
+            }
+            address = Math.min(end, map.base + map.size);
+            if (prot != UnicornConst.UC_PROT_NONE) {
+                backend.mem_map(from, address - from, prot);
+            }
+        }
+        if (address < end) {
+            backend.mem_protect(address, end - address, prot);
+        }
     }
 
     @Override
@@ -355,8 +493,9 @@ public abstract class AbstractLoader<T extends NewFileIO> implements Memory, Loa
     @Override
     public final UnidbgPointer allocateStack(int size) {
         long newAddr = sp - size;
-        long threadStackBase = Memory.STACK_BASE - (long) Memory.STACK_SIZE_OF_MAIN_PAGE * emulator.getPageAlign();
-        if(newAddr <= threadStackBase){
+        long threadStackBase = Memory.STACK_BASE - (long) Memory.STACK_SIZE_OF_MAIN_PAGE * emulator.getPageSize();
+        // The stack point is that of another thread while Java code the thread called calls the guest
+        if(sp > threadStackBase && newAddr <= threadStackBase){
             throw new IllegalStateException("Error! main thread stack point too large. sp=0x" + Long.toHexString(sp) + ", threadStackBase=0x" + Long.toHexString(threadStackBase));
         }
         setStackPoint(newAddr);
@@ -386,7 +525,22 @@ public abstract class AbstractLoader<T extends NewFileIO> implements Memory, Loa
     }
 
     private long stackBase;
-    protected int stackSize;
+    private int stackSize;
+
+    protected final void mapStack() {
+        stackSize = STACK_SIZE_OF_PAGE * emulator.getPageSize();
+        MemoryMap map = new MemoryMap(STACK_BASE - stackSize, stackSize, UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE);
+        backend.mem_map(map.base, map.size, map.prot);
+        stackMaps.put(map.base, map);
+        setStackPoint(STACK_BASE);
+    }
+
+    /**
+     * @return the stack of the main thread, in several parts when the guest has changed the protection of some
+     */
+    protected final Collection<MemoryMap> getStackMaps() {
+        return stackMaps.values();
+    }
 
     @Override
     public long getStackBase() {
@@ -420,7 +574,9 @@ public abstract class AbstractLoader<T extends NewFileIO> implements Memory, Loa
 
     @Override
     public final void addModuleListener(ModuleListener listener) {
-        moduleListeners.add(listener);
+        if (!moduleListeners.contains(listener)) {
+            moduleListeners.add(listener);
+        }
     }
 
     protected final void notifyModuleLoaded(Module module) {
@@ -433,10 +589,7 @@ public abstract class AbstractLoader<T extends NewFileIO> implements Memory, Loa
         try (OutputStream outputStream = Files.newOutputStream(outFile.toPath())) {
             int dump = 0;
             while (dump < size) {
-                long read = size - dump;
-                if (read > ARMEmulator.PAGE_ALIGN) {
-                    read = ARMEmulator.PAGE_ALIGN;
-                }
+                long read = Math.min(size - dump, emulator.getPageSize());
                 byte[] data = pointer.getByteArray(dump, (int) read);
                 outputStream.write(data);
                 dump += (int) read;
@@ -455,7 +608,7 @@ public abstract class AbstractLoader<T extends NewFileIO> implements Memory, Loa
         if (mMapListener != null) {
             mMapListener.onMap(alignment.address, alignment.size, prot);
         }
-        if (memoryMap.put(alignment.address, new MemoryMap(alignment.address, alignment.size, prot)) != null) {
+        if (memoryMap.put(alignment.address, new MemoryMap(alignment.address, alignment.size, prot, false)) != null) {
             log.warn("mem_map replace exists memory map address={}", Long.toHexString(alignment.address));
         }
         return alignment;
@@ -464,16 +617,11 @@ public abstract class AbstractLoader<T extends NewFileIO> implements Memory, Loa
     @Override
     public final Module findModuleByAddress(long address) {
         for (Module module : getLoadedModules()) {
-            long base = getModuleBase(module);
-            if (address >= base && address < base + module.size) {
+            if (module.contains(address)) {
                 return module;
             }
         }
         return null;
-    }
-
-    protected long getModuleBase(Module module) {
-        return module.base;
     }
 
     @Override
@@ -502,6 +650,9 @@ public abstract class AbstractLoader<T extends NewFileIO> implements Memory, Loa
             MemoryMap map = entry.getValue();
             out.writeLong(entry.getKey());
             map.serialize(out);
+            if (map.reserved) {
+                continue;
+            }
             UnidbgPointer pointer = UnidbgPointer.pointer(emulator, map.base);
             assert pointer != null;
             byte[] data = pointer.getByteArray(0, (int) map.size);

@@ -113,40 +113,32 @@ public class UnidbgPointer extends Pointer implements PointerArg {
 
     @Override
     public void read(long offset, short[] buf, int index, int length) {
-        throw new AbstractMethodError();
+        getByteBuffer(offset, length * 2L).asShortBuffer().get(buf, index, length);
     }
 
     @Override
     public void read(long offset, char[] buf, int index, int length) {
-        throw new AbstractMethodError();
+        getByteBuffer(offset, length * 2L).asCharBuffer().get(buf, index, length);
     }
 
     @Override
     public void read(long offset, int[] buf, int index, int length) {
-        for (int i = index; i < length; i++) {
-            buf[i] = getInt((i - index) * 4L + offset);
-        }
+        getByteBuffer(offset, length * 4L).asIntBuffer().get(buf, index, length);
     }
 
     @Override
     public void read(long offset, long[] buf, int index, int length) {
-        for (int i = index; i < length; i++) {
-            buf[i] = getLong((i - index) * 8L + offset);
-        }
+        getByteBuffer(offset, length * 8L).asLongBuffer().get(buf, index, length);
     }
 
     @Override
     public void read(long offset, float[] buf, int index, int length) {
-    	 for (int i = index; i < length; i++) {
-             buf[i] = getFloat((i - index) * 4L + offset);
-         }
+        getByteBuffer(offset, length * 4L).asFloatBuffer().get(buf, index, length);
     }
 
     @Override
     public void read(long offset, double[] buf, int index, int length) {
-    	  for (int i = index; i < length; i++) {
-              buf[i] = getDouble((i - index) * 8L + offset);
-          }
+        getByteBuffer(offset, length * 8L).asDoubleBuffer().get(buf, index, length);
     }
 
     @Override
@@ -186,42 +178,44 @@ public class UnidbgPointer extends Pointer implements PointerArg {
 
     @Override
     public void write(long offset, short[] buf, int index, int length) {
-        for (int i = index; i < length; i++) {
-            setShort((i - index) * 2L + offset, buf[i]);
-        }
+        ByteBuffer buffer = ByteBuffer.allocate(length * 2).order(ByteOrder.LITTLE_ENDIAN);
+        buffer.asShortBuffer().put(buf, index, length);
+        write(offset, buffer.array(), 0, buffer.capacity());
     }
 
     @Override
     public void write(long offset, char[] buf, int index, int length) {
-        throw new AbstractMethodError();
+        ByteBuffer buffer = ByteBuffer.allocate(length * 2).order(ByteOrder.LITTLE_ENDIAN);
+        buffer.asCharBuffer().put(buf, index, length);
+        write(offset, buffer.array(), 0, buffer.capacity());
     }
 
     @Override
     public void write(long offset, int[] buf, int index, int length) {
-        for (int i = index; i < length; i++) {
-            setInt((i - index) * 4L + offset, buf[i]);
-        }
+        ByteBuffer buffer = ByteBuffer.allocate(length * 4).order(ByteOrder.LITTLE_ENDIAN);
+        buffer.asIntBuffer().put(buf, index, length);
+        write(offset, buffer.array(), 0, buffer.capacity());
     }
 
     @Override
     public void write(long offset, long[] buf, int index, int length) {
-        for (int i = index; i < length; i++) {
-            setLong((i - index) * 8L + offset, buf[i]);
-        }
+        ByteBuffer buffer = ByteBuffer.allocate(length * 8).order(ByteOrder.LITTLE_ENDIAN);
+        buffer.asLongBuffer().put(buf, index, length);
+        write(offset, buffer.array(), 0, buffer.capacity());
     }
 
     @Override
     public void write(long offset, float[] buf, int index, int length) {
-        for (int i = index; i < length; i++) {
-            setFloat((i - index) * 4L + offset, buf[i]);
-        }
+        ByteBuffer buffer = ByteBuffer.allocate(length * 4).order(ByteOrder.LITTLE_ENDIAN);
+        buffer.asFloatBuffer().put(buf, index, length);
+        write(offset, buffer.array(), 0, buffer.capacity());
     }
 
     @Override
     public void write(long offset, double[] buf, int index, int length) {
-        for (int i = index; i < length; i++) {
-            setDouble((i - index) * 8L + offset, buf[i]);
-        }
+        ByteBuffer buffer = ByteBuffer.allocate(length * 8).order(ByteOrder.LITTLE_ENDIAN);
+        buffer.asDoubleBuffer().put(buf, index, length);
+        write(offset, buffer.array(), 0, buffer.capacity());
     }
 
     @Override
@@ -334,7 +328,7 @@ public class UnidbgPointer extends Pointer implements PointerArg {
     @Override
     public String getString(long offset, String encoding) {
         long addr = peer + offset;
-        byte[] data = backend.mem_read(addr, 0x10);
+        byte[] data = readStringPart(addr);
         int length = Utils.indexOfNullTerminator(data);
         try {
             if (length < data.length) {
@@ -344,6 +338,13 @@ public class UnidbgPointer extends Pointer implements PointerArg {
         } catch (UnsupportedEncodingException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    /**
+     * @return at most 16 bytes, and none of the next page, which a string that ends before does not need
+     */
+    private byte[] readStringPart(long addr) {
+        return backend.mem_read(addr, 0x10 - (addr & 0xf));
     }
 
     private String readLongString(long offset, long addr, byte[] data, String encoding)
@@ -362,7 +363,7 @@ public class UnidbgPointer extends Pointer implements PointerArg {
             if (size > 0 && offset + baos.size() > size) {
                 throw new InvalidMemoryAccessException();
             }
-            data = backend.mem_read(addr, 0x10);
+            data = readStringPart(addr);
         }
         return stringResult(baos.toString(encoding), baos.size(), encoding);
     }

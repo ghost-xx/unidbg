@@ -3,6 +3,9 @@ package com.github.unidbg.arm.backend;
 import com.github.unidbg.debugger.BreakPoint;
 import com.github.unidbg.debugger.BreakPointCallback;
 
+import com.sun.jna.Pointer;
+
+import java.io.File;
 import java.util.Map;
 
 public interface Backend {
@@ -35,6 +38,20 @@ public interface Backend {
      * @throws BackendException if the register read fails
      */
     Number reg_read(int regId) throws BackendException;
+
+    /**
+     * Reads several CPU registers, values[i] from regIds[i], in one native call where the backend has one: for a
+     * hook that reads many registers on every instruction.
+     *
+     * @param regIds register IDs, as for {@link #reg_read(int)}
+     * @param values the register values, at least as long as regIds
+     * @throws BackendException if a register read fails
+     */
+    default void reg_read_batch(int[] regIds, long[] values) throws BackendException {
+        for (int i = 0; i < regIds.length; i++) {
+            values[i] = reg_read(regIds[i]).longValue();
+        }
+    }
 
     /**
      * Reads a 128-bit SIMD/FP vector register.
@@ -88,7 +105,8 @@ public interface Backend {
     }
 
     /**
-     * Writes a byte array into emulated memory.
+     * Writes a byte array into emulated memory. Code written over code that ran runs as written: a backend that
+     * translates code, or a CPU that caches it, drops what it had of the bytes written.
      *
      * @param address starting guest virtual address
      * @param bytes   data to write
@@ -118,6 +136,37 @@ public interface Backend {
      * @throws BackendException if alignment is invalid or mapping fails
      */
     void mem_map(long address, long size, int perms) throws BackendException;
+
+    /**
+     * Like {@link #mem_map(long, long, int)}, with the content of a file: it takes memory only for the pages that are used, and shares
+     * those that nobody writes to with whoever has the file open. What is written there does not go to the file, which has to stay as
+     * it is until the backend is destroyed.
+     *
+     * @param address page-aligned starting guest virtual address
+     * @param size    page-aligned size in bytes, which the file has from the offset on
+     * @param perms   permissions bitmask (combination of UC_PROT_READ, UC_PROT_WRITE, UC_PROT_EXEC)
+     * @param offset  where the content begins in the file, a multiple of the pages of the guest
+     * @throws BackendException if alignment is invalid or mapping fails
+     */
+    void mem_map_file(long address, long size, int perms, File file, long offset) throws BackendException;
+
+    /**
+     * Like {@link #mem_map_file(long, long, int, File, long)}, with changes to the content. The size is a multiple of
+     * {@link FileChanges#PAGE_SIZE} if there are any.
+     */
+    void mem_map_file(long address, long size, int perms, File file, long offset, FileChanges changes) throws BackendException;
+
+    /**
+     * Like {@link #mem_map(long, long, int)}, with memory of the host, which the guest may have at several addresses. It has to be
+     * there until the guest has it at none of them, or the backend is destroyed.
+     *
+     * @param address page-aligned starting guest virtual address
+     * @param size    page-aligned size in bytes
+     * @param perms   permissions bitmask (combination of UC_PROT_READ, UC_PROT_WRITE, UC_PROT_EXEC)
+     * @param memory  aligned as the pages of the guest. The memory of the host's pages that it begins and ends in has to be there too
+     * @throws BackendException if alignment is invalid or mapping fails
+     */
+    void mem_map_ptr(long address, long size, int perms, Pointer memory) throws BackendException;
 
     /**
      * Changes the access permissions of an existing memory mapping.
@@ -173,9 +222,9 @@ public interface Backend {
     void setFastDebug(boolean fastDebug);
 
     /**
-     * Invalidates the JIT code cache for the specified address range.
-     * Should be called after modifying code in mapped memory to ensure
-     * the backend re-translates the affected region.
+     * Invalidates the JIT code cache for the specified address range, and the CPU's instruction cache for a backend
+     * that runs the code on the CPU. Should be called after the guest modified code by its own stores, as its
+     * cacheflush asks: code written by {@link #mem_write(long, byte[])} needs none of this.
      *
      * @param begin start address of the range (inclusive)
      * @param end   end address of the range (exclusive)
@@ -278,6 +327,27 @@ public interface Backend {
     void emu_stop() throws BackendException;
 
     /**
+     * Has the emulation that runs leave for other code, to go on at its pc later: unlike the other methods, for another
+     * thread to call. It leaves between two instructions, the code hooks of the next one not called yet, and not for a
+     * request that comes as it starts, so the caller asks again while it runs. {@link #isInterrupted()} tells, and an
+     * exclusive load has lost its reservation.
+     */
+    void emu_interrupt();
+
+    /**
+     * @return whether the last {@link #emu_start} returned for {@link #emu_interrupt()}, the code not at its end
+     */
+    boolean isInterrupted();
+
+    /**
+     * @return whether 64-bit code can use the instructions for AES, SHA1 and SHA256, which not every CPU has that runs the
+     * code itself
+     */
+    default boolean hasCryptoInstructions() {
+        return true;
+    }
+
+    /**
      * Releases all resources associated with this backend, including the underlying
      * engine, mapped memory, and registered hooks. The backend must not be used after this call.
      *
@@ -316,22 +386,6 @@ public interface Backend {
      * @param context handle returned by {@link #context_alloc()}
      */
     void context_free(long context);
-
-    /**
-     * Returns the memory page size used by this backend.
-     * Typically 4KB (dynarmic/kvm) or 16KB (hypervisor on Apple Silicon).
-     *
-     * @return page size in bytes
-     */
-    int getPageSize();
-
-    /**
-     * Registers a hook that stops emulation after the specified number of instructions
-     * have been executed. Used for instruction counting and preemptive scheduling.
-     *
-     * @param emu_count maximum number of instructions before the hook fires; must be &gt; 0
-     */
-    void registerEmuCountHook(long emu_count);
 
     /**
      * Returns the CPU feature flags supported by the backend.
@@ -373,7 +427,8 @@ public interface Backend {
     Map<String, Integer> getCpuFeatures();
 
     /**
-     * Returns the total virtual memory size allocated via {@link #mem_map(long, long, int)}.
+     * Returns the total virtual memory size allocated via {@link #mem_map(long, long, int)},
+     * {@link #mem_map_file(long, long, int, File, long, FileChanges)} and {@link #mem_map_ptr(long, long, int, Pointer)}.
      * <p>
      * This is the sum of all mapped pages tracked by the backend's native memory hash table.
      * For unicorn2, this is computed from {@code uc_mem_regions()}.
@@ -387,7 +442,8 @@ public interface Backend {
      * <p>
      * On macOS/Linux, this uses {@code mincore()} to check which pages are actually
      * backed by physical memory, since {@code mmap(MAP_ANONYMOUS)} allocates lazily.
-     * Only pages that have been read from or written to will be counted.
+     * Only pages that have been read from or written to will be counted, and those of a mapped file that the
+     * system has in memory, whoever read them.
      * <p>
      * On Windows (dynarmic) and unicorn2 (QEMU-based), host memory pointers are not
      * accessible, so this returns the same value as {@link #getMemAllocatedSize()}.
@@ -405,6 +461,28 @@ public interface Backend {
      */
     default boolean isHypervisor() {
         return false;
+    }
+
+    /**
+     * Suspends the run whose callback called Java, for Java to start others, which begin with its registers. They end before the
+     * callback returns.
+     *
+     * @return what has the run go on as it was when its callback returns, called after the others ended.
+     */
+    default Runnable suspendRun() {
+        long context = context_alloc();
+        context_save(context);
+        return () -> {
+            context_restore(context);
+            context_free(context);
+        };
+    }
+
+    /**
+     * From now on all registers are those of the instruction when an access faults: the guest has a handler, after which
+     * its code goes on there. Those that are so anyway have nothing to do.
+     */
+    default void enableExactFaults() {
     }
 
 }

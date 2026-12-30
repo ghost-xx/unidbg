@@ -7,7 +7,9 @@ import com.github.unidbg.file.FileResult;
 import com.github.unidbg.file.FileSystem;
 import com.github.unidbg.file.IOResolver;
 import com.github.unidbg.file.linux.AndroidFileIO;
+import com.github.unidbg.file.linux.IOConstants;
 import com.github.unidbg.hook.InlineHook;
+import com.github.unidbg.linux.BionicLinker;
 import com.github.unidbg.linux.file.ByteArrayFileIO;
 import com.github.unidbg.linux.file.DirectoryFileIO;
 import com.github.unidbg.linux.file.LogCatFileIO;
@@ -51,6 +53,7 @@ public class AndroidResolver implements LibraryResolver, IOResolver<AndroidFileI
                 ThreadJoin19.patch(emulator, inlineHook, visitor);
                 break;
             case 23:
+            case 36:
                 ThreadJoin23.patch(emulator, inlineHook, visitor);
                 break;
             default:
@@ -103,7 +106,7 @@ public class AndroidResolver implements LibraryResolver, IOResolver<AndroidFileI
                     canonicalRoot = canonicalRoot + File.separator;
                 }
                 if (!log.getCanonicalPath().startsWith(canonicalRoot)) {
-                    return FileResult.<AndroidFileIO>failed(UnixEmulator.EACCES);
+                    return FileResult.failed(UnixEmulator.EACCES);
                 }
                 File logDir = log.getParentFile();
                 if (!logDir.exists() && !logDir.mkdirs()) {
@@ -112,19 +115,21 @@ public class AndroidResolver implements LibraryResolver, IOResolver<AndroidFileI
                 if (!log.exists() && !log.createNewFile()) {
                     throw new IOException("create new file failed: " + log);
                 }
-                return FileResult.<AndroidFileIO>success(new LogCatFileIO(emulator, oflags, log, path));
+                return FileResult.success(new LogCatFileIO(emulator, oflags, log, path));
             } catch (IOException e) {
                 throw new IllegalStateException(e);
             }
         }
 
-        if (".".equals(path)) {
-            return FileResult.success(createFileIO(fileSystem.createWorkDir(), path, oflags));
-        }
-
         String androidResource = FilenameUtils.normalize("/android/sdk" + sdk + "/" + path, true);
         URL url = getClass().getResource(androidResource);
+        if (url == null && (path.startsWith("/system/lib/") || path.startsWith("/system/lib64/"))) {
+            url = getClass().getResource("/android/sdk" + sdk + path.substring("/system".length()).replace('+', 'p'));
+        }
         if (url != null) {
+            if (path.startsWith("/system/") && (oflags & IOConstants.O_ACCMODE) != IOConstants.O_RDONLY) {
+                return FileResult.failed(UnixEmulator.EROFS);
+            }
             return FileResult.fallback(createFileIO(url, path, oflags));
         }
 
@@ -147,19 +152,20 @@ public class AndroidResolver implements LibraryResolver, IOResolver<AndroidFileI
                     if (entry.isDirectory()) {
                         Enumeration<JarEntry> entryEnumeration = jarFile.entries();
                         List<DirectoryFileIO.DirectoryEntry> list = new ArrayList<>();
+                        String dir = entry.getName().endsWith("/") ? entry.getName() : entry.getName() + "/"; // Spring Boot gives it without
                         while (entryEnumeration.hasMoreElements()) {
                             JarEntry check = entryEnumeration.nextElement();
-                            if (entry.getName().equals(check.getName())) {
+                            if (dir.equals(check.getName())) {
                                 continue;
                             }
-                            if (check.getName().startsWith(entry.getName())) {
+                            if (check.getName().startsWith(dir)) {
                                 boolean isDir = check.isDirectory();
-                                String sub = check.getName().substring(entry.getName().length());
+                                String sub = check.getName().substring(dir.length());
                                 if (isDir) {
                                     sub = sub.substring(0, sub.length() - 1);
                                 }
                                 if (!sub.contains("/")) {
-                                    list.add(new DirectoryFileIO.DirectoryEntry(true, sub));
+                                    list.add(new DirectoryFileIO.DirectoryEntry(!isDir, sub));
                                 }
                             }
                         }
@@ -179,7 +185,7 @@ public class AndroidResolver implements LibraryResolver, IOResolver<AndroidFileI
 
     private AndroidFileIO createFileIO(File file, String pathname, int oflags) {
         if (file.canRead()) {
-            return file.isDirectory() ? new DirectoryFileIO(oflags, pathname) : new SimpleFileIO(oflags, file, pathname);
+            return file.isDirectory() ? new DirectoryFileIO(oflags, pathname, file) : new SimpleFileIO(oflags, file, pathname);
         }
 
         return null;
@@ -188,6 +194,9 @@ public class AndroidResolver implements LibraryResolver, IOResolver<AndroidFileI
     @Override
     public void onSetToLoader(Emulator<?> emulator) {
         AndroidEmulator androidEmulator = (AndroidEmulator) emulator;
+        if (sdk == BionicLinker.SDK && emulator.is32Bit()) {
+            throw new UnsupportedOperationException("The libraries of sdk " + sdk + " are for 64-bit code only: use those of sdk 23");
+        }
         SyscallHandler<AndroidFileIO> syscallHandler = androidEmulator.getSyscallHandler();
         syscallHandler.addIOResolver(this);
     }

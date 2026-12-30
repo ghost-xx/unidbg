@@ -1,296 +1,296 @@
 package com.github.unidbg.linux.file;
 
-import com.alibaba.fastjson.util.IOUtils;
 import com.github.unidbg.Emulator;
 import com.github.unidbg.arm.backend.Backend;
-import com.github.unidbg.file.FileIO;
 import com.github.unidbg.file.linux.AndroidFileIO;
+import com.github.unidbg.file.linux.IOConstants;
+import com.github.unidbg.linux.AndroidSyscallHandler;
 import com.github.unidbg.unix.UnixEmulator;
-import com.github.unidbg.utils.Inspector;
+import com.github.unidbg.unix.file.StreamSocket;
+import com.github.unidbg.unix.file.TcpChannel;
+import com.sun.jna.Memory;
 import com.sun.jna.Pointer;
-import org.apache.commons.codec.binary.Hex;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
-import java.io.BufferedInputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.ServerSocket;
-import java.net.Socket;
-import java.net.SocketException;
-import java.util.Arrays;
+import java.net.StandardSocketOptions;
 
-public class TcpSocket extends SocketIO implements FileIO {
-
-    private static final Logger log = LoggerFactory.getLogger(TcpSocket.class);
-
-    private final Socket socket;
-    private ServerSocket serverSocket;
+public class TcpSocket extends InetSocketIO implements StreamSocket {
 
     private final Emulator<?> emulator;
+    private final short family;
+    private final TcpChannel channel;
 
     public TcpSocket(Emulator<?> emulator) {
-        this(emulator, new Socket());
+        this(emulator, AF_INET);
     }
 
-    private TcpSocket(Emulator<?> emulator, Socket socket) {
+    public TcpSocket(Emulator<?> emulator, short family) {
+        this(emulator, family, new TcpChannel());
+    }
+
+    private TcpSocket(Emulator<?> emulator, short family, TcpChannel channel) {
+        super(family, SOCK_STREAM, IPPROTO_TCP);
         this.emulator = emulator;
-        this.socket = socket;
+        this.family = family;
+        this.channel = channel;
         if (emulator.getSyscallHandler().isVerbose()) {
             System.out.printf("Tcp opened '%s' from %s%n", this, emulator.getContext().getLRPointer());
         }
     }
 
-    protected OutputStream outputStream;
-    protected InputStream inputStream;
+    private boolean isNonBlock() {
+        return (oflags & IOConstants.O_NONBLOCK) != 0;
+    }
 
     @Override
     public void close() {
-        IOUtils.close(outputStream);
-        IOUtils.close(inputStream);
-        IOUtils.close(socket);
-        IOUtils.close(serverSocket);
+        channel.close();
+    }
+
+    @Override
+    protected int takeError() {
+        return channel.takeError();
+    }
+
+    @Override
+    protected int connect(InetSocketAddress address) throws IOException {
+        return channel.connect(address);
+    }
+
+    @Override
+    public boolean isConnecting() {
+        return channel.isConnecting();
+    }
+
+    @Override
+    public int getConnectResult() {
+        return channel.getConnectResult();
+    }
+
+    @Override
+    public long getTotalSpace() {
+        return channel.getTotalSpace();
+    }
+
+    @Override
+    public boolean canWrite() {
+        return channel.canWrite();
     }
 
     @Override
     public int write(byte[] data) {
-        try {
-            if (log.isDebugEnabled()) {
-                Inspector.inspect(data, "write hex=" + Hex.encodeHexString(data));
-            }
-            outputStream.write(data);
-            return data.length;
-        } catch (IOException e) {
-            log.debug("write failed", e);
-            return -1;
+        return write(data, false);
+    }
+
+    @Override
+    public int write(byte[] data, boolean dontWait) {
+        return channel.write(data, dontWait, getSendTimeout());
+    }
+
+    @Override
+    public boolean raisesSignal(int count) {
+        return count == 0;
+    }
+
+    @Override
+    public int sendto(byte[] data, int flags, Pointer dest_addr, int addrlen) {
+        if ((flags & ~(IGNORED_SEND_FLAGS | MSG_MORE)) != 0) {
+            return super.sendto(data, flags, dest_addr, addrlen);
         }
+        return write(data, (flags & MSG_DONTWAIT) != 0); // the address means nothing for a connection
+    }
+
+    @Override
+    public boolean canRead() {
+        return channel.canRead();
+    }
+
+    @Override
+    public int read(Backend backend, Pointer buffer, int count) {
+        return channel.receive(buffer, count, false, isNonBlock(), getReceiveTimeout());
     }
 
     @Override
     public int recvfrom(Backend backend, Pointer buf, int len, int flags, Pointer src_addr, Pointer addrlen) {
-        boolean peek = (flags & MSG_PEEK) != 0;
-        if (peek &&
-                (flags & ~MSG_PEEK) == 0 &&
-                inputStream.markSupported() &&
-                src_addr == null && addrlen == null) {
-            try {
-                inputStream.mark(len);
-                return readInternal(buf, len, false);
-            } finally {
-                try {
-                    inputStream.reset();
-                } catch (IOException e) {
-                    log.warn("recvfrom", e);
-                }
-            }
+        if (addrlen != null) {
+            addrlen.setInt(0, 0); // a connection does not tell where the data is from
         }
-
-        return super.recvfrom(backend, buf, len, flags, src_addr, addrlen);
+        Pointer buffer = (flags & MSG_TRUNC) == 0 ? buf : new Memory(Math.max(len, 1)); // else the data is dropped
+        return channel.receive(buffer, len, (flags & MSG_PEEK) != 0, isNonBlock(), getReceiveTimeout());
     }
-
-    private byte[] receiveBuf;
 
     @Override
-    public int read(Backend backend, Pointer buffer, int count) {
-        return readInternal(buffer, count, true);
+    protected int available() {
+        return channel.isListening() ? -UnixEmulator.EINVAL : channel.available();
     }
 
-    protected int readInternal(Pointer buffer, int count, boolean logRead) {
-        try {
-            if (receiveBuf == null) {
-                receiveBuf = new byte[socket.getReceiveBufferSize()];
-            }
-            int read = inputStream.read(receiveBuf, 0, Math.min(count, receiveBuf.length));
-            if (read <= 0) {
-                return read;
-            }
+    @Override
+    public int getPollEvents() {
+        return channel.inOneLook(this::lookForEvents);
+    }
 
-            byte[] data = Arrays.copyOf(receiveBuf, read);
-            buffer.write(0, data, 0, data.length);
-            if (logRead && log.isDebugEnabled()) {
-                Inspector.inspect(data, "readInternal socket=" + socket);
-            }
-            return data.length;
-        } catch (IOException e) {
-            log.debug("readInternal", e);
-            return -1;
+    private int lookForEvents() {
+        if (channel.isListening()) {
+            return channel.hasConnection() ? POLLIN : 0;
         }
+        if (channel.isConnecting()) {
+            return 0;
+        }
+        int events = channel.isOutputEnded() || channel.hasSpace() ? POLLOUT : 0;
+        if (channel.available() > 0) {
+            events |= POLLIN;
+        }
+        if (channel.isInputEnded()) {
+            events |= POLLIN | POLLRDHUP;
+        }
+        if (!channel.isConnected() || channel.isInputEnded() && channel.isOutputEnded()) {
+            events |= POLLHUP;
+        }
+        return channel.hasError() ? events | POLLERR : events;
+    }
+
+    @Override
+    public long getTotalInput() {
+        return channel.getTotalInput();
+    }
+
+    @Override
+    public boolean canAccept() {
+        return channel.canAccept();
+    }
+
+    private static final int TCP_INFO = 11;
+
+    @Override
+    byte[] getStruct(int level, int optname) {
+        if (level != IPPROTO_TCP || optname != TCP_INFO) {
+            return super.getStruct(level, optname);
+        }
+        try {
+            InetSocketAddress remote = channel.getRemoteAddress();
+            return TcpInfo.create(getState(), remote != null && remote.getAddress().isLoopbackAddress(), ((AndroidSyscallHandler) emulator.getSyscallHandler()).getSdk());
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private int getState() {
+        if (channel.isListening()) {
+            return TcpInfo.LISTEN;
+        }
+        if (channel.isConnecting()) {
+            return TcpInfo.SYN_SENT;
+        }
+        if (!channel.isConnected() || channel.isInputEnded() && channel.isOutputEnded()) {
+            return TcpInfo.CLOSE;
+        }
+        return channel.isInputEnded() ? TcpInfo.CLOSE_WAIT : channel.isOutputEnded() ? TcpInfo.FIN_WAIT2 : TcpInfo.ESTABLISHED;
+    }
+
+    /**
+     * There is never any urgent data.
+     */
+    @Override
+    public int checkReceive(int flags) {
+        return (flags & MSG_OOB) == 0 ? super.checkReceive(flags) : -UnixEmulator.EINVAL;
+    }
+
+    @Override
+    public int checkAccept() {
+        return isListening() ? 0 : -UnixEmulator.EINVAL;
+    }
+
+    @Override
+    protected boolean isListening() {
+        return channel.isListening();
     }
 
     @Override
     public int listen(int backlog) {
-        try {
-            serverSocket = new ServerSocket();
-            com.alibaba.fastjson.util.IOUtils.close(socket);
-            serverSocket.bind(socket.getLocalSocketAddress(), backlog);
-            return 0;
-        } catch (IOException e) {
-            log.debug("listen failed", e);
-            emulator.getMemory().setErrno(UnixEmulator.EOPNOTSUPP);
-            return -1;
-        }
+        return channel.listen(backlog);
     }
 
     @Override
     public AndroidFileIO accept(Pointer addr, Pointer addrlen) {
+        if (!channel.isListening()) { // also when another thread ended that while this one waited
+            emulator.getMemory().setErrno(UnixEmulator.EINVAL);
+            return null;
+        }
         try {
-            Socket socket = serverSocket.accept();
-            TcpSocket io = new TcpSocket(emulator, socket);
-            io.inputStream = new BufferedInputStream(socket.getInputStream());
-            io.outputStream = socket.getOutputStream();
+            TcpChannel connection = channel.accept(isNonBlock(), getReceiveTimeout());
+            if (connection == null) {
+                emulator.getMemory().setErrno(UnixEmulator.EAGAIN);
+                return null;
+            }
+            TcpSocket io = new TcpSocket(emulator, family, connection);
+            io.inheritOptions(this);
             if (addr != null) {
                 io.getpeername(addr, addrlen);
             }
             return io;
         } catch (IOException e) {
-            log.debug("accept failed", e);
-            emulator.getMemory().setErrno(UnixEmulator.EAGAIN);
-            return null;
+            throw new IllegalStateException(e);
         }
     }
 
     @Override
-    protected int bind_ipv4(Pointer addr, int addrlen) {
-        int sa_family = addr.getShort(0);
-        if (sa_family != AF_INET) {
-            throw new AbstractMethodError("sa_family=" + sa_family);
-        }
-
-        try {
-            int port = Short.reverseBytes(addr.getShort(2)) & 0xffff;
-            InetSocketAddress address = new InetSocketAddress(InetAddress.getByAddress(addr.getByteArray(4, 4)), port);
-            if (log.isDebugEnabled()) {
-                byte[] data = addr.getByteArray(0, addrlen);
-                Inspector.inspect(data, "address=" + address);
-            }
-            socket.bind(address);
-            return 0;
-        } catch (IOException e) {
-            log.debug("bind ipv4 failed", e);
-            emulator.getMemory().setErrno(UnixEmulator.EADDRINUSE);
-            return -1;
-        }
+    protected int bind(InetSocketAddress address) throws IOException {
+        return channel.bind(address);
     }
 
     @Override
-    protected int connect_ipv4(Pointer addr, int addrlen) {
-        if (log.isDebugEnabled()) {
-            byte[] data = addr.getByteArray(0, addrlen);
-            Inspector.inspect(data, "addr");
-        }
-
-        int sa_family = addr.getShort(0);
-        if (sa_family != AF_INET) {
-            throw new AbstractMethodError("sa_family=" + sa_family);
-        }
-
-        try {
-            int port = Short.reverseBytes(addr.getShort(2)) & 0xffff;
-            InetSocketAddress address = new InetSocketAddress(InetAddress.getByAddress(addr.getByteArray(4, 4)), port);
-            socket.connect(address);
-            outputStream = socket.getOutputStream();
-            inputStream = new BufferedInputStream(socket.getInputStream());
-            return 0;
-        } catch (IOException e) {
-            log.debug("connect ipv4 failed", e);
-            emulator.getMemory().setErrno(UnixEmulator.ECONNREFUSED);
-            return -1;
-        }
+    protected InetSocketAddress getRemoteSocketAddress() throws IOException {
+        return channel.getRemoteAddress();
     }
 
     @Override
-    protected int connect_ipv6(Pointer addr, int addrlen) {
-        if (log.isDebugEnabled()) {
-            byte[] data = addr.getByteArray(0, addrlen);
-            Inspector.inspect(data, "addr");
-        }
-
-        int sa_family = addr.getShort(0);
-        if (sa_family != AF_INET6) {
-            throw new AbstractMethodError("sa_family=" + sa_family);
-        }
-
-        try {
-            int port = Short.reverseBytes(addr.getShort(2)) & 0xffff;
-            InetSocketAddress address = new InetSocketAddress(InetAddress.getByAddress(addr.getByteArray(8, 16)), port);
-            socket.connect(address);
-            outputStream = socket.getOutputStream();
-            inputStream = new BufferedInputStream(socket.getInputStream());
-            return 0;
-        } catch (IOException e) {
-            log.debug("connect ipv6 failed", e);
-            emulator.getMemory().setErrno(UnixEmulator.ECONNREFUSED);
-            return -1;
-        }
+    public int getAcceptedPort() {
+        return channel.getAcceptedPort();
     }
 
     @Override
-    public int getpeername(Pointer addr, Pointer addrlen) {
-        InetSocketAddress remote = (InetSocketAddress) socket.getRemoteSocketAddress();
-        fillAddress(remote, addr, addrlen);
-        return 0;
-    }
-
-    @Override
-    protected InetSocketAddress getLocalSocketAddress() {
-        return (InetSocketAddress) socket.getLocalSocketAddress();
-    }
-
-    @Override
-    protected void setKeepAlive(int keepAlive) throws SocketException {
-        socket.setKeepAlive(keepAlive != 0);
-    }
-
-    @Override
-    protected void setSendBufferSize(int size) throws SocketException {
-        socket.setSendBufferSize(size);
-
-    }
-
-    @Override
-    protected void setReceiveBufferSize(int size) throws SocketException {
-        socket.setReceiveBufferSize(size);
-    }
-
-    @Override
-    protected void setReuseAddress(int reuseAddress) throws SocketException {
-        socket.setReuseAddress(reuseAddress != 0);
-    }
-
-    @Override
-    protected void setTcpNoDelay(int tcpNoDelay) throws SocketException {
-        socket.setTcpNoDelay(tcpNoDelay != 0);
-    }
-
-    @Override
-    protected int getTcpNoDelay() throws SocketException {
-        return socket.getTcpNoDelay() ? 1 : 0;
+    protected InetSocketAddress getLocalSocketAddress() throws IOException {
+        return channel.getLocalAddress();
     }
 
     @Override
     public int shutdown(int how) {
-        switch (how) {
-            case SHUT_RD:
-            case SHUT_WR:
-                com.alibaba.fastjson.util.IOUtils.close(outputStream);
-                outputStream = null;
-                return 0;
-            case SHUT_RDWR:
-                com.alibaba.fastjson.util.IOUtils.close(outputStream);
-                IOUtils.close(inputStream);
-                outputStream = null;
-                inputStream = null;
-                return 0;
-        }
+        return channel.shutdown(how);
+    }
 
-        return super.shutdown(how);
+    @Override
+    protected void setKeepAlive(int keepAlive) throws IOException {
+        channel.setOption(StandardSocketOptions.SO_KEEPALIVE, keepAlive != 0);
+    }
+
+    @Override
+    protected void setSendBufferSize(int size) throws IOException {
+        channel.setOption(StandardSocketOptions.SO_SNDBUF, size);
+    }
+
+    @Override
+    protected void setReceiveBufferSize(int size) throws IOException {
+        channel.setOption(StandardSocketOptions.SO_RCVBUF, size);
+    }
+
+    @Override
+    protected void setReuseAddress(int reuseAddress) throws IOException {
+        channel.setOption(StandardSocketOptions.SO_REUSEADDR, reuseAddress != 0);
+    }
+
+    @Override
+    protected void setLinger(int seconds) throws IOException {
+        channel.setOption(StandardSocketOptions.SO_LINGER, seconds);
+    }
+
+    @Override
+    protected void setTcpNoDelay(int tcpNoDelay) throws IOException {
+        channel.setOption(StandardSocketOptions.TCP_NODELAY, tcpNoDelay != 0);
     }
 
     @Override
     public String toString() {
-        return socket.toString();
+        return channel.toString();
     }
 }

@@ -1,19 +1,19 @@
 #pragma once
-#include "khash.h"
 #include "vcpu.h"
 
+// The page table covers the IPA space, which bounds the guest's addresses: stage 1 is an identity map, so VA = IPA
 #define PAGE_TABLE_ADDRESS_SPACE_BITS 36
+// The pages of Hypervisor.framework, of stage 2
 #define PAGE_BITS 14 // 16k
 #define HVF_PAGE_SIZE (1ULL << PAGE_BITS)
+#define TABLE_PART_BITS 11 // the entries of page_table in one page of the host
 #define HVF_PAGE_MASK (HVF_PAGE_SIZE-1)
-
-typedef struct memory_page {
-  void *addr;
-  int perms;
-  hv_ipa_t ipa;
-} *t_memory_page;
-
-KHASH_MAP_INIT_INT64(memory, t_memory_page)
+// The pages of the guest, of stage 1
+#define GUEST_PAGE_BITS 12 // 4k
+#define GUEST_PAGE_SIZE (1ULL << GUEST_PAGE_BITS)
+#define GUEST_PAGE_MASK (GUEST_PAGE_SIZE-1)
+#define NUM_GUEST_PAGES (1ULL << (PAGE_TABLE_ADDRESS_SPACE_BITS - GUEST_PAGE_BITS))
+#define PAGE_MAPPED 0x80
 
 /* Valid Syndrome Register EC field values */
 enum arm_exception_class {
@@ -68,6 +68,8 @@ static uint32_t syn_get_ec(uint64_t syn) {
 }
 
 #define PSR_MODE_EL0t	0x00000000
+#define PSR_MODE_EL1h	0x00000005
+#define PSR_MODE_MASK	0x0000000f
 
 #define PSR_F_BIT	0x00000040
 #define PSR_I_BIT	0x00000080
@@ -100,4 +102,5 @@ typedef struct cpu_context {
   uint64_t cpacr;
   uint64_t tpidr;
   uint64_t tpidrro;
+  bool exclusive_lost; // as hypervisor_cpu has it
 } *t_cpu_context;

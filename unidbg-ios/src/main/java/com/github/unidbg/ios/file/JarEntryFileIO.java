@@ -3,9 +3,8 @@ package com.github.unidbg.ios.file;
 import com.github.unidbg.Emulator;
 import com.github.unidbg.arm.backend.Backend;
 import com.github.unidbg.file.ios.BaseDarwinFileIO;
+import com.github.unidbg.file.ios.RegularFileIO;
 import com.github.unidbg.file.ios.StatStructure;
-import com.github.unidbg.ios.struct.kernel.StatFS;
-import com.github.unidbg.pointer.UnidbgPointer;
 import com.github.unidbg.unix.IO;
 import com.sun.jna.Pointer;
 import org.apache.commons.io.IOUtils;
@@ -18,7 +17,7 @@ import java.time.Instant;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 
-public class JarEntryFileIO extends BaseDarwinFileIO {
+public class JarEntryFileIO extends BaseDarwinFileIO implements RegularFileIO {
 
     private final String path;
     private final File jarFile;
@@ -29,19 +28,6 @@ public class JarEntryFileIO extends BaseDarwinFileIO {
         this.path = path;
         this.jarFile = jarFile;
         this.entry = entry;
-    }
-
-    @Override
-    public int fcntl(Emulator<?> emulator, int cmd, long arg) {
-        if (cmd == F_GETPATH) {
-            UnidbgPointer pointer = UnidbgPointer.pointer(emulator, arg);
-            if (pointer != null) {
-                pointer.setString(0, getPath());
-            }
-            return 0;
-        }
-
-        return super.fcntl(emulator, cmd, arg);
     }
 
     private int pos;
@@ -90,23 +76,21 @@ public class JarEntryFileIO extends BaseDarwinFileIO {
     }
 
     @Override
-    public int lseek(int offset, int whence) {
-        switch (whence) {
-            case SEEK_SET:
-                pos = offset;
-                return pos;
-            case SEEK_CUR:
-                pos += offset;
-                return pos;
-            case SEEK_END:
-                pos = (int) entry.getSize() + offset;
-                return pos;
+    public long lseek(long offset, int whence) {
+        long position = getOffset(pos, getLength(), offset, whence);
+        if (position >= 0) {
+            pos = Math.toIntExact(position);
         }
-        return super.lseek(offset, whence);
+        return position;
     }
 
     @Override
-    protected byte[] getMmapData(long addr, int offset, int length) {
+    public long getLength() {
+        return entry.getSize();
+    }
+
+    @Override
+    protected byte[] getMmapData(long addr, long offset, int length) {
         try (JarFile jarFile = new JarFile(this.jarFile); InputStream inputStream = jarFile.getInputStream(entry)) {
             if (offset == 0 && length == entry.getSize()) {
                 return IOUtils.toByteArray(inputStream);
@@ -122,25 +106,14 @@ public class JarEntryFileIO extends BaseDarwinFileIO {
     }
 
     @Override
-    public int ioctl(Emulator<?> emulator, long request, long argp) {
-        return 0;
-    }
-
-    @Override
     public int fstat(Emulator<?> emulator, StatStructure stat) {
-        int blockSize = emulator.getPageAlign();
-        stat.st_dev = 1;
-        stat.st_mode = (short) (IO.S_IFREG | 0x777);
-        stat.setSize(entry.getSize());
-        stat.setBlockCount(entry.getSize() / blockSize);
-        stat.st_blksize = blockSize;
-        stat.st_ino = 7;
-        stat.st_uid = 0;
-        stat.st_gid = 0;
+        getInode(emulator).stat(stat, path, IO.S_IFREG, 1, entry.getSize());
         FileTime ct = entry.getCreationTime();
         FileTime at = entry.getLastAccessTime();
         FileTime mt = entry.getLastModifiedTime();
-        stat.setLastModification(mt == null ? System.currentTimeMillis() : mt.toMillis());
+        if (mt != null) {
+            stat.setLastModification(mt.toMillis());
+        }
         if (ct != null) {
             Instant instant = ct.toInstant();
             stat.setSt_ctimespec(instant.getEpochSecond(), instant.getNano());
@@ -151,18 +124,6 @@ public class JarEntryFileIO extends BaseDarwinFileIO {
             stat.setSt_atimespec(instant.getEpochSecond(), instant.getNano());
         }
         stat.pack();
-        return 0;
-    }
-
-    @Override
-    public int listxattr(Pointer namebuf, int size, int options) {
-        return 0;
-    }
-
-    @Override
-    public int fstatfs(StatFS statFS) {
-        statFS.f_iosize = (int) entry.getSize();
-        statFS.pack();
         return 0;
     }
 

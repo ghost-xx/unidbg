@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.guest"
+    android:versionCode="7"
+    android:versionName="1.2">
+
+    <uses-sdk
+        android:minSdkVersion="26"
+        android:targetSdkVersion="34" />
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:name="com.example.App"
+        android:appComponentFactory="com.example.Factory"
+        android:label="@string/label">
+
+        <service android:name="com.example.Service">
+            <meta-data
+                android:name="key"
+                android:value="of the service" />
+        </service>
+
+        <!-- They do not start in this order, and the last two not at all -->
+        <provider
+            android:name="com.example.Provider$Second"
+            android:authorities="com.example.guest.second"
+            android:exported="false" />
+        <provider
+            android:name="com.example.Provider$First"
+            android:authorities="com.example.guest.first;com.example.guest.other"
+            android:exported="false"
+            android:initOrder="5" />
+        <provider
+            android:name="com.example.Provider$Remote"
+            android:authorities="com.example.guest.remote"
+            android:exported="false"
+            android:process=":remote" />
+        <provider
+            android:name="com.example.Provider$Disabled"
+            android:authorities="com.example.guest.disabled"
+            android:enabled="false"
+            android:exported="false" />
+    </application>
+</manifest>

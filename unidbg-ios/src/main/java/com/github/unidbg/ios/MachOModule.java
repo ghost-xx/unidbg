@@ -1,8 +1,8 @@
 package com.github.unidbg.ios;
 
-import com.github.unidbg.AbstractEmulator;
 import com.github.unidbg.Alignment;
 import com.github.unidbg.Emulator;
+import com.github.unidbg.InitCalls;
 import com.github.unidbg.Module;
 import com.github.unidbg.Symbol;
 import com.github.unidbg.Utils;
@@ -18,54 +18,53 @@ import com.github.unidbg.ios.struct.SegmentCommand;
 import com.github.unidbg.ios.struct.SegmentCommand32;
 import com.github.unidbg.ios.struct.SegmentCommand64;
 import com.github.unidbg.memory.MemRegion;
-import com.github.unidbg.memory.Memory;
-import com.github.unidbg.memory.MemoryBlock;
-import com.github.unidbg.memory.SvcMemory;
 import com.github.unidbg.pointer.UnidbgPointer;
-import com.github.unidbg.spi.InitFunction;
 import com.github.unidbg.spi.InitFunctionFilter;
 import com.github.unidbg.spi.LibraryFile;
+import com.github.unidbg.thread.Task;
 import com.github.unidbg.utils.Inspector;
 import com.github.unidbg.virtualmodule.VirtualSymbol;
-import com.github.zhkl0228.demumble.DemanglerFactory;
-import com.github.zhkl0228.demumble.GccDemangler;
 import com.sun.jna.Pointer;
 import io.kaitai.MachO;
-import io.kaitai.struct.ByteBufferKaitaiStream;
+import io.kaitai.struct.KaitaiStruct;
+import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.io.FilenameUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
 
     final Emulator<?> emulator;
     final MachO machO;
-    final MachO.SymtabCommand symtabCommand;
+    private final SymbolTable symbolTable;
     final MachO.DysymtabCommand dysymtabCommand;
     final ByteBuffer buffer;
     final List<NeedLibrary> lazyLoadNeededList;
+    Collection<RunPath> runPaths = Collections.emptyList();
     final Map<String, Module> upwardLibraries;
     final Map<String, Module> exportModules;
     private final String path;
     final MachO.DyldInfoCommand dyldInfoCommand;
     final MachO.LinkeditDataCommand chainedFixups;
 
-    final List<InitFunction> routines;
-    final List<InitFunction> initFunctionList;
+    final List<MachOModuleInit> routines;
+    final List<MachOModuleInit> initFunctionList;
 
     public final long machHeader;
     public final long slide;
@@ -73,21 +72,29 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
     boolean indirectSymbolBound;
     boolean lazyPointerProcessed;
 
-    private final Map<String, Symbol> symbolMap = new HashMap<>();
-    final Map<String, MachOSymbol> otherSymbols = new HashMap<>();
-
     private final Logger log;
 
     final boolean executable;
     final MachOLoader loader;
-    private final List<HookListener> hookListeners;
+    final List<HookListener> hookListeners;
     final List<String> ordinalList;
 
     private final Section fEHFrameSection;
     private final Section fUnwindInfoSection;
     public final Map<String, MachO.SegmentCommand64.Section64> objcSections;
 
-    final Map<String, ExportSymbol> exportSymbols;
+    private final Supplier<ModuleSymbols> symbolReader;
+    private ModuleSymbols symbols;
+
+    /**
+     * Read when a symbol of the library is asked for by name, which happens to few libraries of a system.
+     */
+    final ModuleSymbols getSymbols() {
+        if (symbols == null) {
+            symbols = symbolReader.get();
+        }
+        return symbols;
+    }
 
     final Segment[] segments;
 
@@ -104,27 +111,41 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
         throw new UnsupportedOperationException("offset2Virtual address=0x" + Long.toHexString(address));
     }
 
-    public final boolean validAddress(long address) {
-        address &= ARM64E_MASK;
-        for (Segment ph : segments) {
-            if (ph.fileSize == 0) {
-                continue;
-            }
-            if (address >= ph.vmAddr && address < (ph.vmAddr + ph.vmSize)) {
-                return true;
-            }
+    private final Section threadLocalSection;
+    /** The thread local variables of each thread that used one, those of the main thread under null. */
+    private final Map<Task, UnidbgPointer> threadLocals = new WeakHashMap<>();
+
+    /**
+     * What the thunk of a thread local variable gives: its address in the current thread. The descriptor holds the thunk,
+     * a key, which is not used here, and the offset of the variable.
+     */
+    final long getThreadLocal(UnidbgPointer descriptor) {
+        Task task = emulator.get(Task.TASK_KEY);
+        Task thread = task == null || task.isMainThread() ? null : task;
+        UnidbgPointer variables = threadLocals.get(thread);
+        if (variables == null) {
+            byte[] initial = emulator.getBackend().mem_read(base + threadLocalSection.addr, threadLocalSection.size);
+            variables = emulator.getMemory().malloc(initial.length, true).getPointer();
+            variables.write(initial);
+            threadLocals.put(thread, variables);
         }
-        return false;
+        return variables.peer + descriptor.getLong(16);
     }
 
     final List<FixupChains.LazyFixup> unbindTargets = new ArrayList<>();
 
     final void onLoadNewModule(MachOModule module) {
-        boolean containsOrdinal = ordinalList.contains(module.path);
-        if (containsOrdinal) {
-            unbindTargets.removeIf(fixup -> fixup.fixup(emulator));
-        }
+        // A dependency is found by its name too: its path may start with @rpath
+        boolean containsOrdinal = ordinalList.stream().anyMatch(path -> path.equals(module.path) || FilenameUtils.getName(path).equals(module.name));
+        unbindTargets.removeIf(fixup -> (containsOrdinal || fixup.isFlatLookup()) && fixup.fixup(emulator));
         log.debug("onLoadNewModule: {}, containsOrdinal={}, unbindTargetSize={}", module, containsOrdinal, unbindTargets.size());
+    }
+
+    /**
+     * Binds what a library that this one needs exports from one that was loaded later, as libobjc of macOS 27 does with objc_msgSend.
+     */
+    final void bindLate() {
+        unbindTargets.removeIf(fixup -> fixup.fixup(emulator));
     }
 
     @Override
@@ -161,7 +182,7 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
         return ret;
     }
 
-    private final List<InitFunction> allInitFunctionList;
+    private final List<MachOModuleInit> allInitFunctionList;
 
     static long computeSlide(Emulator<?> emulator, long machHeader) {
         Pointer pointer = UnidbgPointer.pointer(emulator, machHeader);
@@ -189,15 +210,15 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
     MachOModule(MachO machO, String name, long base, long size, Map<String, Module> neededLibraries, List<MemRegion> regions,
                 MachO.SymtabCommand symtabCommand, MachO.DysymtabCommand dysymtabCommand, ByteBuffer buffer,
                 List<NeedLibrary> lazyLoadNeededList, Map<String, Module> upwardLibraries, Map<String, Module> exportModules,
-                String path, Emulator<?> emulator, MachO.DyldInfoCommand dyldInfoCommand, MachO.LinkeditDataCommand chainedFixups, UnidbgPointer envp, UnidbgPointer apple, UnidbgPointer vars,
+                String path, Emulator<?> emulator, MachO.DyldInfoCommand dyldInfoCommand, MachO.LinkeditDataCommand chainedFixups, MachO.LinkeditDataCommand exportsTrie, ProgramArguments program, UnidbgPointer vars,
                 long machHeader, boolean executable, MachOLoader loader, List<HookListener> hookListeners, List<String> ordinalList,
-                Section fEHFrameSection, Section fUnwindInfoSection,
+                Section fEHFrameSection, Section fUnwindInfoSection, Section threadLocalSection,
                 Map<String, MachO.SegmentCommand64.Section64> objcSections,
                 Segment[] segments, LibraryFile libraryFile, InitFunctionFilter initFunctionFilter) {
         super(name, base, size, neededLibraries, regions, libraryFile);
         this.emulator = emulator;
         this.machO = machO;
-        this.symtabCommand = symtabCommand;
+        this.symbolTable = symtabCommand == null ? null : new SymbolTable(symtabCommand, buffer, emulator.is64Bit());
         this.dysymtabCommand = dysymtabCommand;
         this.buffer = buffer;
         this.lazyLoadNeededList = lazyLoadNeededList;
@@ -206,8 +227,7 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
         this.path = path;
         this.dyldInfoCommand = dyldInfoCommand;
         this.chainedFixups = chainedFixups;
-        this.envp = envp;
-        this.apple = apple;
+        this.program = program;
         this.vars = vars;
         this.machHeader = machHeader;
         this.slide = machHeader == 0 ? 0 : computeSlide(emulator, machHeader);
@@ -217,14 +237,15 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
         this.ordinalList = ordinalList;
         this.fEHFrameSection = fEHFrameSection;
         this.fUnwindInfoSection = fUnwindInfoSection;
+        this.threadLocalSection = threadLocalSection;
         this.objcSections = objcSections;
         this.segments = segments;
         this.initFunctionFilter = initFunctionFilter;
 
         this.log = LoggerFactory.getLogger("com.github.unidbg.ios." + name);
         this.routines = machO == null ? Collections.emptyList() : parseRoutines(machO);
-        this.initFunctionList = machO == null ? Collections.emptyList() : parseInitFunction(machO, buffer.duplicate(), name, emulator);
-        List<InitFunction> allInitFunctionList = new ArrayList<>(routines.size() + initFunctionList.size());
+        this.initFunctionList = machO == null ? Collections.emptyList() : parseInitFunction(machO);
+        List<MachOModuleInit> allInitFunctionList = new ArrayList<>(routines.size() + initFunctionList.size());
         allInitFunctionList.addAll(routines);
         allInitFunctionList.addAll(initFunctionList);
         this.allInitFunctionList = Collections.unmodifiableList(allInitFunctionList);
@@ -233,80 +254,21 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
             log.debug("allInitFunctionList={}", allInitFunctionList);
         }
 
-        if (machO == null) {
-            exportSymbols = Collections.emptyMap();
-            return;
+        ByteBuffer exportNodes = ByteBuffer.allocate(0);
+        if (exportsTrie != null) {
+            exportNodes = slice(buffer, exportsTrie.dataOff(), exportsTrie.dataSize());
+        } else if (dyldInfoCommand != null) {
+            exportNodes = slice(buffer, dyldInfoCommand.exportOff(), dyldInfoCommand.exportSize());
         }
+        ByteBuffer exports = exportNodes;
+        this.symbolReader = () -> new ModuleSymbols(this, log, exports, symbolTable, exportsTrie != null);
+    }
 
-        exportSymbols = processExportNode(log, dyldInfoCommand, buffer);
-
-        if (symtabCommand != null) {
-            buffer.limit((int) (symtabCommand.strOff() + symtabCommand.strSize()));
-            buffer.position((int) symtabCommand.strOff());
-            ByteBuffer strBuffer = buffer.slice();
-            try (ByteBufferKaitaiStream io = new ByteBufferKaitaiStream(strBuffer)) {
-                for (MachO.SymtabCommand.Nlist nlist : symtabCommand.symbols()) {
-                    int type = nlist.type() & N_TYPE;
-                    if (nlist.un() == 0) {
-                        continue;
-                    }
-
-                    boolean isWeakDef = (nlist.desc() & N_WEAK_DEF) != 0;
-                    boolean isThumb = (nlist.desc() & N_ARM_THUMB_DEF) != 0;
-                    strBuffer.position((int) nlist.un());
-                    String symbolName = new String(io.readBytesTerm(0, false, true, true), StandardCharsets.US_ASCII);
-                    MachOSymbol symbol = new MachOSymbol(this, nlist, symbolName);
-                    if ((type == N_SECT || type == N_ABS) && (nlist.type() & N_STAB) == 0) {
-                        ExportSymbol exportSymbol = null;
-                        if (exportSymbols.isEmpty() || (exportSymbol = exportSymbols.remove(symbolName)) != null) {
-                            if (log.isDebugEnabled()) {
-                                log.debug("nlist un=0x{}, symbolName={}, type=0x{}, isWeakDef={}, isThumb={}, value=0x{}", Long.toHexString(nlist.un()), symbolName, Long.toHexString(nlist.type()), isWeakDef, isThumb, Long.toHexString(nlist.value()));
-                            }
-
-                            if (exportSymbol != null && symbol.getAddress() == exportSymbol.getOtherWithBase()) {
-                                if (log.isDebugEnabled()) {
-                                    log.debug("nlist un=0x{}, symbolName={}, value=0x{}, address=0x{}, other=0x{}", Long.toHexString(nlist.un()), symbolName, Long.toHexString(nlist.value()), Long.toHexString(exportSymbol.getValue()), Long.toHexString(exportSymbol.getOtherWithBase()));
-                                }
-                                if (symbolMap.put(symbolName, exportSymbol) != null) {
-                                    log.warn("Replace exist symbol: {}, exportSymbol={}", symbolName, exportSymbol);
-                                }
-                            } else {
-                                Symbol old = symbolMap.put(symbolName, symbol);
-                                if (old != null && !old.equals(symbol)) {
-                                    GccDemangler demangler = DemanglerFactory.createDemangler();
-                                    Logger log = LoggerFactory.getLogger(AbstractEmulator.class);
-                                    if (log.isDebugEnabled()) {
-                                        this.log.warn("Replace exist symbol: {}, demangledSymbol={}, old=0x{}, symbol=0x{}, path={}", symbolName, demangler.demangle(symbolName), Long.toHexString(old.getAddress()), Long.toHexString(symbol.getAddress()), path);
-                                    } else {
-                                        this.log.debug("Replace exist symbol: {}, demangledSymbol={}, old=0x{}, symbol=0x{}, path={}", symbolName, demangler.demangle(symbolName), Long.toHexString(old.getAddress()), Long.toHexString(symbol.getAddress()), path);
-                                    }
-                                }
-                            }
-                        } else {
-                            if (log.isDebugEnabled()) {
-                                log.debug("nlist FILTER un=0x{}, symbolName={}, type=0x{}, isWeakDef={}, isThumb={}, value=0x{}", Long.toHexString(nlist.un()), symbolName, Long.toHexString(nlist.type()), isWeakDef, isThumb, Long.toHexString(nlist.value()));
-                            }
-                        }
-                    } else if (type == N_INDR) {
-                        strBuffer.position(nlist.value().intValue());
-                        String indirectSymbol = new String(io.readBytesTerm(0, false, true, true), StandardCharsets.US_ASCII);
-                        if (!symbolName.equals(indirectSymbol)) {
-                            log.debug("nlist same indirect symbolName={}, indirectSymbol={}", symbolName, indirectSymbol);
-                            if (symbolMap.put(symbolName, new IndirectSymbol(symbolName, this, indirectSymbol)) != null) {
-                                log.warn("Replace exist symbol: {}, indirectSymbol={}", symbolName, indirectSymbol);
-                            }
-                        } else {
-                            log.debug("nlist indirect symbolName={}, indirectSymbol={}", symbolName, indirectSymbol);
-                        }
-                    } else {
-                        log.debug("nlist isWeakDef={}, isThumb={}, type={}, symbolName={}", isWeakDef, isThumb, type, symbolName);
-                        otherSymbols.put(symbolName, symbol);
-                    }
-                }
-            } catch (IOException e) {
-                throw new RuntimeException(e);
-            }
-        }
+    private static ByteBuffer slice(ByteBuffer buffer, long offset, long size) {
+        ByteBuffer part = buffer.duplicate();
+        part.limit((int) (offset + size));
+        part.position((int) offset);
+        return part.slice();
     }
 
     public boolean hasWeakDefines() {
@@ -319,179 +281,73 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
             throw new IllegalStateException("Invalid entry point");
         }
 
-        Memory memory = emulator.getMemory();
-        final UnidbgPointer stack = memory.allocateStack(0);
-
-        int argc = 0;
-        List<Pointer> argv = new ArrayList<>();
-
-        argv.add(memory.writeStackString(emulator.getProcessName()));
-        argc++;
-
-        for (int i = 0; args != null && i < args.length; i++) {
-            String arg = args[i];
-            argv.add(memory.writeStackString(arg));
-            argc++;
-        }
-
-        Pointer auxvPointer = memory.allocateStack(emulator.getPointerSize());
-        assert auxvPointer != null;
-        auxvPointer.setPointer(0, null);
-
-        Pointer envPointer = memory.allocateStack(emulator.getPointerSize());
-        assert envPointer != null;
-        envPointer.setPointer(0, null);
-
-        Pointer pointer = memory.allocateStack(emulator.getPointerSize());
-        assert pointer != null;
-        pointer.setPointer(0, null); // NULL-terminated argv
-
-        Collections.reverse(argv);
-        for (Pointer arg : argv) {
-            pointer = memory.allocateStack(emulator.getPointerSize());
-            assert pointer != null;
-            pointer.setPointer(0, arg);
-        }
-
-        if (log.isDebugEnabled()) {
-            UnidbgPointer sp = memory.allocateStack(0);
-            byte[] data = sp.getByteArray(0, (int) (stack.peer - sp.peer));
-            Inspector.inspect(data, "callEntry sp=0x" + Long.toHexString(memory.getStackPoint()) + ", envPointer=" + envPointer + ", auxvPointer=" + auxvPointer);
-        }
-
-        Pointer argvPointer = memory.allocateStack(0);
-
-        if (emulator.is64Bit()){
-            long currSP = memory.getStackPoint();
-            long mis = currSP & 0xF;
-            if (mis != 0) {
-                memory.allocateStack((int) mis);
-            }
-        }
-
-        return emulateFunction(emulator, machHeader + entryPoint, argc, argvPointer, envPointer, auxvPointer).intValue();
+        ProgramArguments arguments = loader.createMainArguments(this, args);
+        return emulateFunction(emulator, machHeader + entryPoint, arguments.argc, arguments.argv, arguments.envp, arguments.apple).intValue();
     }
 
     private boolean initialized;
 
-    final void doInitialization(Emulator<?> emulator) {
-        try {
-            if (initialized || isVirtual()) {
-                return;
-            }
+    /**
+     * Initializes this module after the libraries that it needs, each of them once.
+     *
+     * @param initializer gets every module that has to be initialized
+     */
+    final void initialize(Consumer<MachOModule> initializer) {
+        if (initialized || isVirtual()) {
+            return;
+        }
+        initialized = true;
+        for (Module module : neededLibraries.values().toArray(new Module[0])) {
+            ((MachOModule) module).initialize(initializer);
+        }
+        initializer.accept(this);
+    }
 
-            if (loader.executableModule == null) {
-                vars.setPointer(0, UnidbgPointer.pointer(emulator, machHeader)); // _NSGetMachExecuteHeader
-            }
+    /**
+     * Initializes this module before the libraries that it needs.
+     */
+    final void initializeAlone(Consumer<MachOModule> initializer) {
+        initialized = true;
+        initializer.accept(this);
+    }
 
-            callRoutines(emulator);
-            for (Module module : neededLibraries.values()) {
-                MachOModule mm = (MachOModule) module;
-                mm.doInitialization(emulator);
-            }
-            callInitFunction(emulator);
-        } finally {
-            initialized = true;
+    /**
+     * Warns of functions that were not called because a symbol is missing. A device does not load such a library.
+     */
+    final void checkInitialized() {
+        if (!initialized && !(routines.isEmpty() && initFunctionList.isEmpty())) {
+            LoggerFactory.getLogger(MachOModule.class).warn("The initializers of {} are not called unless forceCallInit is true: these symbols are not bound: {}", name, symbolNotBound);
         }
     }
 
-    final void callRoutines(Emulator<?> emulator) {
-        Logger log = LoggerFactory.getLogger(MachOModule.class);
-        if (log.isDebugEnabled() && !routines.isEmpty()) {
-            log.debug("callRoutines name={}", name);
+    final void callInitFunctions(Emulator<?> emulator) {
+        if (loader.executableModule == null) {
+            vars.setPointer(0, UnidbgPointer.pointer(emulator, machHeader)); // _NSGetMachExecuteHeader
         }
-        while (!routines.isEmpty()) {
-            InitFunction routine = routines.remove(0);
-            if (initFunctionFilter == null || initFunctionFilter.accept(emulator, routine.getAddress())) {
-                routine.call(emulator);
-            }
-        }
+        log.debug("callInitFunctions name={}", name);
+        createInitCalls(emulator).run();
     }
 
-    private void callInitFunction(Emulator<?> emulator) {
-        if (log.isDebugEnabled() && !initFunctionList.isEmpty()) {
-            log.debug("callInitFunction name={}", name);
+    private InitCalls createInitCalls(Emulator<?> emulator) {
+        InitCalls calls = new InitCalls(emulator);
+        for (List<MachOModuleInit> functions : Arrays.asList(routines, initFunctionList)) {
+            calls.add(this, initFunctionFilter, functions);
+            functions.clear();
         }
-
-        while (!initFunctionList.isEmpty()) {
-            InitFunction initFunction = initFunctionList.remove(0);
-            if(initFunctionFilter == null || initFunctionFilter.accept(emulator, initFunction.getAddress())) {
-                initFunction.call(emulator);
-            }
-        }
+        return calls;
     }
 
-    private void processExportNode(Logger log, ByteBuffer buffer, byte[] cummulativeString, int curStrOffset, Map<String, ExportSymbol> map) {
-        final int terminalSize = Utils.readULEB128(buffer).intValue();
-
-        if (terminalSize != 0) {
-            buffer.mark();
-            int flags = Utils.readULEB128(buffer).intValue();
-            long address;
-            long other;
-            String importName;
-            if ((flags & EXPORT_SYMBOL_FLAGS_REEXPORT) != 0) {
-                address = 0;
-                other = Utils.readULEB128(buffer).longValue();
-                ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                byte b;
-                while ((b = buffer.get()) != 0) {
-                    baos.write(b);
-                }
-                importName = baos.toString();
-            } else {
-                address = Utils.readULEB128(buffer).longValue();
-                if((flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER) != 0) {
-                    other = Utils.readULEB128(buffer).longValue();
-                } else {
-                    other = 0;
-                }
-                importName = null;
-            }
-            String symbolName = new String(cummulativeString, 0, curStrOffset);
-            map.put(symbolName, new ExportSymbol(symbolName, address, this, other, flags));
-            if (log.isDebugEnabled()) {
-                log.debug("exportNode symbolName={}, address=0x{}, other=0x{}, importName={}, flags=0x{}", symbolName, Long.toHexString(address), Long.toHexString(other), importName, Integer.toHexString(flags));
-            }
-            buffer.reset();
-            buffer.position(buffer.position() + terminalSize);
-        }
-
-        int childrenCount = buffer.get() & 0xff;
-        for (int i = 0; i < childrenCount; i++) {
-            int edgeStrLen = 0;
-            byte b;
-            while ((b = buffer.get()) != 0) {
-                int index = curStrOffset + edgeStrLen;
-                if (index >= cummulativeString.length) {
-                    throw new IllegalStateException("index=" + index + ", length=" + cummulativeString.length + ", module=" + path);
-                }
-                cummulativeString[index] = b;
-                ++edgeStrLen;
-            }
-            cummulativeString[curStrOffset+edgeStrLen] = 0;
-
-            int childNodeOffset = Utils.readULEB128(buffer).intValue();
-
-            ByteBuffer duplicate = buffer.duplicate();
-            duplicate.position(childNodeOffset);
-            processExportNode(log, duplicate, cummulativeString, curStrOffset+edgeStrLen, map);
-        }
-    }
-
-    private Map<String, ExportSymbol> processExportNode(Logger log, MachO.DyldInfoCommand dyldInfoCommand, ByteBuffer buffer) {
-        if (dyldInfoCommand == null) {
-            return Collections.emptyMap();
-        }
-
-        Map<String, ExportSymbol> map = new HashMap<>();
-        if (dyldInfoCommand.exportSize() > 0) {
-            buffer = buffer.duplicate();
-            buffer.limit((int) (dyldInfoCommand.exportOff() + dyldInfoCommand.exportSize()));
-            buffer.position((int) dyldInfoCommand.exportOff());
-            processExportNode(log, buffer.slice(), new byte[0x4000], 0, map);
-        }
-        return map;
+    /**
+     * Takes the functions that initialize this module, for a guest that calls them itself.
+     *
+     * @return gives the next one when the one before has returned, null when there is no other: the function and its arguments (int argc, const char* argv[], const char* envp[], const char* apple[], const struct ProgramVars* vars)
+     */
+    final Supplier<long[]> takeInitCalls(Emulator<?> emulator) {
+        InitCalls calls = createInitCalls(emulator);
+        return () -> {
+            long address = calls.next();
+            return address == 0 ? null : new long[]{address, program.argc, program.argv.peer, program.envp.peer, program.apple.peer, vars.peer};
+        };
     }
 
     public final String findSymbolNameByAddress(long address) {
@@ -598,8 +454,74 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
         return null;
     }
 
-    private List<InitFunction> parseRoutines(MachO machO) {
-        List<InitFunction> routines = new ArrayList<>();
+    /**
+     * @return the property list with the entitlements in the code signature, or null
+     */
+    final byte[] getEntitlements() {
+        MachO.CsBlob.Entitlement entitlement = (MachO.CsBlob.Entitlement) findSignature(MachO.CsBlob.BlobIndex.CsslotType.ENTITLEMENTS);
+        return entitlement == null ? null : entitlement.data();
+    }
+
+    /**
+     * @return who the code signature says that it is, which is the identifier of the bundle for an app, or null
+     */
+    final String getSigningIdentifier() {
+        MachO.CsBlob.CodeDirectory directory = (MachO.CsBlob.CodeDirectory) findSignature(MachO.CsBlob.BlobIndex.CsslotType.CODE_DIRECTORY);
+        return directory == null ? null : directory.ident();
+    }
+
+    /**
+     * @return CS_*, those that the signature has, 0 without one
+     */
+    final int getSigningFlags() {
+        MachO.CsBlob.CodeDirectory directory = (MachO.CsBlob.CodeDirectory) findSignature(MachO.CsBlob.BlobIndex.CsslotType.CODE_DIRECTORY);
+        return directory == null ? 0 : (int) directory.flags();
+    }
+
+    /**
+     * @return what the kernel takes for the identity of the code, the first 20 bytes of the hash of its directory, null without a
+     * signature
+     */
+    final byte[] getCodeDirectoryHash() {
+        MachO.CsBlob.CodeDirectory directory = (MachO.CsBlob.CodeDirectory) findSignature(MachO.CsBlob.BlobIndex.CsslotType.ALTERNATE_CODE_DIRECTORIES);
+        if (directory == null) { // no stronger one beside the first
+            directory = (MachO.CsBlob.CodeDirectory) findSignature(MachO.CsBlob.BlobIndex.CsslotType.CODE_DIRECTORY);
+        }
+        if (directory == null) {
+            return null;
+        }
+        MachO.CsBlob blob = directory._parent();
+        byte[] data = ByteBuffer.allocate((int) blob.length()).putInt((int) blob.magic().id()).putInt((int) blob.length()).put(blob._raw_body()).array();
+        switch (directory.hashType()) {
+            case CS_HASHTYPE_SHA1:
+                return DigestUtils.sha1(data);
+            case CS_HASHTYPE_SHA256:
+                return Arrays.copyOf(DigestUtils.sha256(data), CS_CDHASH_LEN);
+            default:
+                throw new UnsupportedOperationException("Code directory with the hash type " + directory.hashType() + ": " + path);
+        }
+    }
+
+    static final int CS_CDHASH_LEN = 20;
+    private static final int CS_HASHTYPE_SHA1 = 1;
+    private static final int CS_HASHTYPE_SHA256 = 2;
+
+    private KaitaiStruct findSignature(MachO.CsBlob.BlobIndex.CsslotType type) {
+        for (MachO.LoadCommand command : machO.loadCommands()) {
+            if (command.type() == MachO.LoadCommandType.CODE_SIGNATURE) {
+                MachO.CsBlob signature = ((MachO.CodeSignatureCommand) command.body()).codeSignature();
+                for (MachO.CsBlob.BlobIndex index : ((MachO.CsBlob.SuperBlob) signature.body()).blobs()) {
+                    if (index.type() == type) {
+                        return (KaitaiStruct) index.blob().body();
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private List<MachOModuleInit> parseRoutines(MachO machO) {
+        List<MachOModuleInit> routines = new ArrayList<>();
         for (MachO.LoadCommand command : machO.loadCommands()) {
             switch (command.type()) {
                 case ROUTINES: {
@@ -608,7 +530,7 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
                     if (log.isDebugEnabled()) {
                         log.debug("parseRoutines address=0x{}", Long.toHexString(address));
                     }
-                    routines.add(new MachOModuleInit(this, envp, apple, vars, false, address));
+                    routines.add(new MachOModuleInit(this, program, vars, "Routine", base + address, null));
                     break;
                 }
                 case ROUTINES_64: {
@@ -617,7 +539,7 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
                     if (log.isDebugEnabled()) {
                         log.debug("parseRoutines64 address=0x{}", Long.toHexString(address));
                     }
-                    routines.add(new MachOModuleInit(this, envp, apple, vars, false, address));
+                    routines.add(new MachOModuleInit(this, program, vars, "Routine", base + address, null));
                     break;
                 }
             }
@@ -625,63 +547,50 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
         return routines;
     }
 
-    private List<InitFunction> parseInitFunction(MachO machO, ByteBuffer buffer, String libName, Emulator<?> emulator) {
-        List<InitFunction> initFunctionList = new ArrayList<>();
+    private List<MachOModuleInit> parseInitFunction(MachO machO) {
+        List<MachOModuleInit> initFunctionList = new ArrayList<>();
         for (MachO.LoadCommand command : machO.loadCommands()) {
             switch (command.type()) {
                 case SEGMENT:
                     MachO.SegmentCommand segmentCommand = (MachO.SegmentCommand) command.body();
                     for (MachO.SegmentCommand.Section section : segmentCommand.sections()) {
-                        parseInitFunction(buffer, libName, emulator, initFunctionList, section.flags(), section.size(), section.offset());
+                        parseInitFunction(initFunctionList, section.flags(), section.size(), section.addr());
                     }
                     break;
                 case SEGMENT_64:
                     MachO.SegmentCommand64 segmentCommand64 = (MachO.SegmentCommand64) command.body();
                     for (MachO.SegmentCommand64.Section64 section : segmentCommand64.sections()) {
-                        parseInitFunction(buffer, libName, emulator, initFunctionList, section.flags(), section.size(), section.offset());
+                        parseInitFunction(initFunctionList, section.flags(), section.size(), section.addr());
                     }
             }
         }
         return initFunctionList;
     }
 
-    private void parseInitFunction(ByteBuffer buffer, String libName, Emulator<?> emulator, List<InitFunction> initFunctionList, long flags, long size, long offset) {
+    private void parseInitFunction(List<MachOModuleInit> initFunctionList, long flags, long size, long sectionAddress) {
         long type = flags & SECTION_TYPE;
         if (type == S_MOD_INIT_FUNC_POINTERS) {
-            long elementCount = size / emulator.getPointerSize();
-            buffer.order(ByteOrder.LITTLE_ENDIAN);
-            buffer.limit((int) (offset + size));
-            buffer.position((int) offset);
-            for (int i = 0; i < elementCount; i++) {
-                long address = emulator.is32Bit() ? buffer.getInt() : buffer.getLong();
-                if (log.isDebugEnabled()) {
-                    log.debug("parseInitFunction libName={}, address=0x{}, offset=0x{}, elementCount={}", libName, Long.toHexString(address), Long.toHexString(offset), elementCount);
-                }
-                initFunctionList.add(new MachOModuleInit(this, envp, apple, vars, true, address));
+            for (long offset = 0; offset < size; offset += emulator.getPointerSize()) {
+                UnidbgPointer pointer = Objects.requireNonNull(UnidbgPointer.pointer(emulator, base + sectionAddress + offset));
+                long address = emulator.is32Bit() ? pointer.getInt(0) : pointer.getLong(0);
+                log.debug("parseInitFunction pointer={}, address=0x{}", pointer, Long.toHexString(address));
+                initFunctionList.add(new MachOModuleInit(this, program, vars, "Init", base + address, pointer));
             }
         } else if (type == S_INIT_FUNC_OFFSETS) {
-            long elementCount = size / 4;
-            buffer.order(ByteOrder.LITTLE_ENDIAN);
-            buffer.limit((int) (offset + size));
-            buffer.position((int) offset);
-
-            for (int i = 0; i < elementCount; i++) {
-                long initOffset = buffer.getInt() & 0xffffffffL;
-                long address = this.machHeader + initOffset;
-                if (log.isDebugEnabled()) {
-                    log.debug("parseInitOffset libName={}, func_offset=0x{}, func_addr=0x{}, offset=0x{}, elementCount={}", libName, Long.toHexString(initOffset), Long.toHexString(address), Long.toHexString(offset), elementCount);
-                }
-                initFunctionList.add(new MachOModuleInitOffset(this, envp, apple, vars, address));
+            for (long offset = 0; offset < size; offset += 4) {
+                UnidbgPointer pointer = Objects.requireNonNull(UnidbgPointer.pointer(emulator, base + sectionAddress + offset));
+                long address = machHeader + (pointer.getInt(0) & 0xffffffffL);
+                log.debug("parseInitFunction pointer={}, function=0x{}", pointer, Long.toHexString(address));
+                initFunctionList.add(new MachOModuleInit(this, program, vars, "InitOffset", address, null));
             }
         }
     }
 
-    private final UnidbgPointer envp;
-    private final UnidbgPointer apple;
+    private final ProgramArguments program;
     private final UnidbgPointer vars;
 
-    final Map<String, Module> neededLibraries() {
-        return neededLibraries;
+    final void addDependency(NeedLibrary library, MachOModule module) {
+        (library.upward ? upwardLibraries : neededLibraries).put(FilenameUtils.getBaseName(module.name), module);
     }
 
     @Override
@@ -690,18 +599,7 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
     }
 
     MachOSymbol getSymbolByIndex(int index) {
-        buffer.limit((int) (symtabCommand.strOff() + symtabCommand.strSize()));
-        buffer.position((int) symtabCommand.strOff());
-        ByteBuffer strBuffer = buffer.slice();
-
-        try (ByteBufferKaitaiStream io = new ByteBufferKaitaiStream(strBuffer)) {
-            MachO.SymtabCommand.Nlist nlist = symtabCommand.symbols().get(index);
-            strBuffer.position((int) nlist.un());
-            String symbolName = new String(io.readBytesTerm(0, false, true, true), StandardCharsets.US_ASCII);
-            return new MachOSymbol(this, nlist, symbolName);
-        } catch (IOException e) {
-            throw new RuntimeException(e);
-        }
+        return new MachOSymbol(this, symbolTable, index, symbolTable.getName(index));
     }
 
     @Override
@@ -722,9 +620,9 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
     }
 
     private Symbol findSymbolByNameInternal(String name, boolean withDependencies) {
-        Symbol symbol = symbolMap.get(name);
+        Symbol symbol = getSymbols().get(name);
         if (symbol == null) {
-            ExportSymbol es = exportSymbols.get(name);
+            ExportSymbol es = getSymbols().getExport(name);
             if (es != null) {
                 if (es.isReExport()) {
                     int ordinal = (int) es.getOther();
@@ -732,7 +630,7 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
                         String path = ordinalList.get(ordinal - 1);
                         MachOModule reexportedFrom = loader.modules.get(FilenameUtils.getName(path));
                         if (reexportedFrom != null) {
-                            symbol = reexportedFrom.findSymbolByName(name, false);
+                            symbol = reexportedFrom.findSymbolByName(es.getImportName(), false);
                         }
                     } else {
                         throw new IllegalStateException("ordinal=" + ordinal);
@@ -771,6 +669,23 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
     }
 
     private ObjectiveCProcessor objectiveCProcessor;
+    private boolean objectiveCProcessorLoaded;
+
+    /** Read on first use, which takes a while for a large image. Null without ObjC metadata, or when the file holds it in
+     * a form not known yet, which is warned about once: the symbol table still names what it can. */
+    private ObjectiveCProcessor getObjectiveCProcessor() {
+        if (!objectiveCProcessorLoaded) {
+            objectiveCProcessorLoaded = true;
+            if (!objcSections.isEmpty()) {
+                try {
+                    objectiveCProcessor = new CDObjectiveC2Processor(this);
+                } catch (RuntimeException e) {
+                    log.warn("Cannot read the ObjC metadata of {}", name, e);
+                }
+            }
+        }
+        return objectiveCProcessor;
+    }
 
     @Override
     public Symbol findClosestSymbolByAddress(long addr, boolean fast) {
@@ -786,99 +701,61 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
             return null;
         }
 
-        List<MachO.SymtabCommand.Nlist> symbols = symtabCommand.symbols();
-        MachO.SymtabCommand.Nlist bestSymbol = null;
-
-        // first walk all global symbols
-        for (long i = dysymtabCommand.iExtDefSym(); i < dysymtabCommand.iExtDefSym() + dysymtabCommand.nExtDefSym(); i++) {
-            MachO.SymtabCommand.Nlist nlist = symbols.get((int) i);
-            if ((nlist.type() & N_TYPE) == N_SECT) {
-                if ( bestSymbol == null ) {
-                    if ( nlist.value() <= targetAddress ) {
-                        bestSymbol = nlist;
-                    }
-                } else if ( (nlist.value() <= targetAddress) && (bestSymbol.value() < nlist.value()) ) {
-                    bestSymbol = nlist;
-                }
-            }
-        }
-
-        // next walk all local symbols
-        for (long i = dysymtabCommand.iLocalSym(); i < dysymtabCommand.iLocalSym() + dysymtabCommand.nLocalSym(); i++) {
-            MachO.SymtabCommand.Nlist nlist = symbols.get((int) i);
-            if ((nlist.type() & N_TYPE) == N_SECT && ((nlist.type() & N_STAB) == 0)) {
-                if ( bestSymbol == null ) {
-                    if ( nlist.value() <= targetAddress ) {
-                        bestSymbol = nlist;
-                    }
-                } else if ( (nlist.value() <= targetAddress) && (bestSymbol.value() < nlist.value()) ) {
-                    bestSymbol = nlist;
-                }
-            }
-        }
+        long firstExternal = dysymtabCommand.iExtDefSym(), firstLocal = dysymtabCommand.iLocalSym();
+        int best = findClosestSymbol(firstExternal, firstExternal + dysymtabCommand.nExtDefSym(), targetAddress, -1);
+        best = findClosestSymbol(firstLocal, firstLocal + dysymtabCommand.nLocalSym(), targetAddress, best);
 
         Symbol symbol = null;
-        if (bestSymbol != null) {
-            buffer.limit((int) (symtabCommand.strOff() + symtabCommand.strSize()));
-            buffer.position((int) symtabCommand.strOff());
-            ByteBuffer strBuffer = buffer.slice();
-            strBuffer.position((int) bestSymbol.un());
-
-            try (ByteBufferKaitaiStream io = new ByteBufferKaitaiStream(strBuffer)) {
-                String symbolName = new String(io.readBytesTerm(0, false, true, true), StandardCharsets.US_ASCII);
-                // strip off leading underscore
-                if (symbolName.startsWith("_")) {
-                    symbolName = symbolName.substring(1);
-                }
-                symbol = new MachOSymbol(this, bestSymbol, symbolName);
-                // never return the mach_header symbol
-                if ((symbol.getAddress() & ~1) == base) {
-                    return null;
-                }
-            } catch (IOException e) {
-                throw new RuntimeException(e);
+        if (best != -1) {
+            String symbolName = symbolTable.getName(best);
+            // strip off leading underscore
+            if (symbolName.startsWith("_")) {
+                symbolName = symbolName.substring(1);
+            }
+            MachOSymbol machOSymbol = new MachOSymbol(this, symbolTable, best, symbolName);
+            // The symbol of the mach header, which is all a stripped executable keeps, names no code
+            if ((machOSymbol.getAddress() & ~1) != machHeader) {
+                symbol = machOSymbol;
             }
         }
 
-        try {
-            if (!fast && objectiveCProcessor == null && objcSections != null && !objcSections.isEmpty()) {
-                objectiveCProcessor = new CDObjectiveC2Processor(this, emulator, buffer);
-            }
-            if (!fast && objectiveCProcessor != null) {
-                if (executable) {
-                    long entry = machHeader + entryPoint;
-                    if (addr >= entry && (symbol == null || entry > symbol.getAddress())) {
-                        symbol = new ExportSymbol("main", entry, this, 0, com.github.unidbg.ios.MachO.EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE);
-                    }
+        if (!fast) {
+            if (executable) {
+                long entry = machHeader + entryPoint;
+                if (addr >= entry && (symbol == null || entry > symbol.getAddress())) {
+                    symbol = new ExportSymbol("main", entry, this, 0, com.github.unidbg.ios.MachO.EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE);
                 }
-                for (int i = 0; i < allInitFunctionList.size(); i++) {
-                    InitFunction initFunction = allInitFunctionList.get(i);
-                    long address = initFunction.getAddress();
-                    if (addr >= address && (symbol == null || address > symbol.getAddress())) {
-                        symbol = new ExportSymbol("InitFunc_" + i, address, this, 0, com.github.unidbg.ios.MachO.EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE);
-                    }
-                }
-
-                symbol = objectiveCProcessor.findObjcSymbol(symbol, targetAddress, this);
             }
-        } catch (Exception e) {
-            if (LoggerFactory.getLogger(AbstractEmulator.class).isTraceEnabled()) {
-                e.printStackTrace(System.err);
+            for (int i = 0; i < allInitFunctionList.size(); i++) {
+                long address = allInitFunctionList.get(i).getAddressInFile();
+                if (addr >= address && (symbol == null || address > symbol.getAddress())) {
+                    symbol = new ExportSymbol("InitFunc_" + i, address, this, 0, com.github.unidbg.ios.MachO.EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE);
+                }
+            }
+            ObjectiveCProcessor processor = getObjectiveCProcessor();
+            if (processor != null) {
+                symbol = processor.findObjcSymbol(symbol, targetAddress, this);
             }
         }
 
         return symbol;
     }
 
-    @Override
-    public java.util.Collection<com.github.unidbg.Symbol> getExportedSymbols() {
-        java.util.List<com.github.unidbg.Symbol> result = new java.util.ArrayList<>(symbolMap.values());
-        for (java.util.Map.Entry<String, ExportSymbol> entry : exportSymbols.entrySet()) {
-            if (!symbolMap.containsKey(entry.getKey())) {
-                result.add(entry.getValue());
+    /**
+     * @return the index of the last symbol at or before an address, that of the best one so far when none of these is closer
+     */
+    private int findClosestSymbol(long first, long end, long address, int best) {
+        for (int i = (int) first; i < end; i++) {
+            if (symbolTable.isInSection(i) && symbolTable.getValue(i) <= address && (best == -1 || symbolTable.getValue(best) < symbolTable.getValue(i))) {
+                best = i;
             }
         }
-        return result;
+        return best;
+    }
+
+    @Override
+    public Collection<Symbol> getExportedSymbols() {
+        return getSymbols().getAll();
     }
 
     @Override
@@ -901,12 +778,66 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
     }
 
     final Set<UnidbgPointer> addImageCallSet = new HashSet<>();
-    final Set<UnidbgPointer> boundCallSet = new HashSet<>();
-    final Set<UnidbgPointer> dependentsInitializedCallSet = new HashSet<>();
-    final Set<UnidbgPointer> initializedCallSet = new HashSet<>();
+
+    final byte[] getUUID() {
+        for (MachO.LoadCommand command : machO.loadCommands()) {
+            if (command.type() == MachO.LoadCommandType.UUID) {
+                return ((MachO.UuidCommand) command.body()).uuid();
+            }
+        }
+        return new byte[16];
+    }
+
+    private static final int CRASH_INFO_VERSION = 5;
+    private static final int CRASH_INFO_VERSION_26 = 7; // since iOS 26, with more behind the messages
+
+    /**
+     * What the library tells the report of a crash, before it calls abort or traps: a struct crashreporter_annotations_t, which
+     * the libraries of Apple have in a section of their own since iOS 9.
+     */
+    final List<String> getCrashMessages() {
+        List<String> messages = new ArrayList<>();
+        for (MachO.LoadCommand command : machO.loadCommands()) {
+            if (command.type() == MachO.LoadCommandType.SEGMENT_64) {
+                for (MachO.SegmentCommand64.Section64 section : ((MachO.SegmentCommand64) command.body()).sections()) {
+                    if ("__crash_info".equals(section.sectName())) {
+                        addCrashMessages(messages, UnidbgPointer.pointer(emulator, slide + section.addr()));
+                    }
+                }
+            }
+        }
+        return messages;
+    }
+
+    private void addCrashMessages(List<String> messages, UnidbgPointer info) {
+        long version = info.getLong(0);
+        if (version != CRASH_INFO_VERSION && version != CRASH_INFO_VERSION_26) {
+            log.warn("Unknown version of what {} tells about a crash: {}", name, Inspector.inspectString(info.getByteArray(0, 64), "__crash_info"));
+            return;
+        }
+        for (int offset : new int[]{8, 32}) { // message and message2
+            UnidbgPointer message = info.getPointer(offset);
+            if (message != null) {
+                messages.add(message.getString(0).trim());
+            }
+        }
+    }
+
+    /**
+     * @return the callback and what it gets: const mach_header* mh, const char* path, bool unloadable
+     */
+    final long[] createLoadCall(UnidbgPointer callback) {
+        return new long[]{callback.peer, machHeader, UnidbgPointer.nativeValue(createPathMemory(emulator.getSvcMemory())), 0};
+    }
 
     boolean objcNotifyMapped;
     boolean objcNotifyInit;
+
+    @Override
+    protected UnidbgPointer findPathMemory() {
+        LibraryFile libraryFile = getLibraryFile();
+        return libraryFile instanceof SharedCacheImage ? UnidbgPointer.pointer(emulator, ((SharedCacheImage) libraryFile).pathAddress) : null;
+    }
 
     @Override
     public String getPath() {
@@ -927,7 +858,7 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
         list.sort((o1, o2) -> (int) (o1.peer - o2.peer));
         UnidbgPointer first = list.get(0);
         UnidbgPointer last = list.get(list.size() - 1);
-        Alignment alignment = ARM.align(first.peer, last.peer - first.peer, emulator.getPageAlign());
+        Alignment alignment = ARM.align(first.peer, last.peer - first.peer, emulator.getPageSize());
         final long base = alignment.address;
         final long size = alignment.size;
 
@@ -943,7 +874,7 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
                 Collections.emptyMap(),
                 Collections.emptyMap(),
                 name, emulator, null, null, null, null, null, 0L, false, null,
-                Collections.emptyList(), Collections.emptyList(), null, null, null, null, null,
+                Collections.emptyList(), Collections.emptyList(), null, null, null, null, null, null,
                 null) {
             @Override
             public Symbol findSymbolByName(String name, boolean withDependencies) {
@@ -1151,28 +1082,14 @@ public class MachOModule extends Module implements com.github.unidbg.ios.MachO {
         return machHeader;
     }
 
-    final void callObjcNotifyMapped(UnidbgPointer _objcNotifyMapped) {
-        if (_objcNotifyMapped != null && !objcNotifyMapped) {
-            SvcMemory svcMemory = emulator.getSvcMemory();
-            MemoryBlock block = emulator.getMemory().malloc(emulator.getPointerSize() * 2, true);
-            try {
-                Pointer paths = block.getPointer();
-                Pointer mh = paths.share(emulator.getPointerSize());
-                paths.setPointer(0, createPathMemory(svcMemory));
-                mh.setPointer(0, UnidbgPointer.pointer(emulator, machHeader));
-                Module.emulateFunction(emulator, _objcNotifyMapped.peer, 1, paths, mh);
-                objcNotifyMapped = true;
-            } finally {
-                block.free();
-            }
+    /**
+     * The segments of an image in the dyld shared cache are far from each other, with those of other images between them.
+     */
+    @Override
+    public boolean contains(long address) {
+        if (getLibraryFile() instanceof SharedCacheImage) {
+            return getRegions().stream().anyMatch(region -> address >= region.begin && address < region.end);
         }
-    }
-
-    final void callObjcNotifyInit(UnidbgPointer _objcNotifyInit) {
-        if (_objcNotifyInit != null && !objcNotifyInit && objcNotifyMapped) {
-            SvcMemory svcMemory = emulator.getSvcMemory();
-            Module.emulateFunction(emulator, _objcNotifyInit.peer, createPathMemory(svcMemory), machHeader);
-            objcNotifyInit = true;
-        }
+        return super.contains(address);
     }
 }

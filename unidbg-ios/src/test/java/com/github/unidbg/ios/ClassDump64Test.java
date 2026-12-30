@@ -14,7 +14,6 @@ import com.github.unidbg.hook.substrate.ISubstrate;
 import com.github.unidbg.ios.classdump.ClassDumper;
 import com.github.unidbg.ios.classdump.IClassDumper;
 import com.github.unidbg.ios.hook.Substrate;
-import com.github.unidbg.ios.ipa.SymbolResolver;
 import com.github.unidbg.ios.objc.ObjC;
 import com.github.unidbg.ios.struct.objc.ObjcClass;
 import com.github.unidbg.ios.struct.objc.ObjcObject;
@@ -26,7 +25,7 @@ public class ClassDump64Test extends EmulatorTest<ARMEmulator<DarwinFileIO>> {
 
     @Override
     protected LibraryResolver createLibraryResolver() {
-        return new DarwinResolver().setOverride();
+        return new DarwinResolver();
     }
 
     @Override
@@ -40,10 +39,6 @@ public class ClassDump64Test extends EmulatorTest<ARMEmulator<DarwinFileIO>> {
     }
 
     public void testClassDump() {
-        emulator.getMemory().addHookListener(new SymbolResolver(emulator));
-
-        MachOLoader loader = (MachOLoader) emulator.getMemory();
-        loader.setObjcRuntime(true);
         IClassDumper classDumper = ClassDumper.getInstance(emulator);
         ISubstrate substrate = Substrate.getInstance(emulator);
 
@@ -79,8 +74,8 @@ public class ClassDump64Test extends EmulatorTest<ARMEmulator<DarwinFileIO>> {
         assertTrue(oClassDump.getMeta().isMetaClass());
         System.out.println("[" + emulator.getBackend() + "]className=" + oClassDump.getName() + ", metaClassName=" + oClassDump.getMeta().getName());
 
-        ObjcObject str = oClassDump.callObjc("my_dump_class:", "NSTimeZone");
-        System.out.println(str.getDescription());
+        String str = oClassDump.invoke("my_dump_class:", "NSTimeZone");
+        System.out.println(str);
 
         classDumper.searchClass("ClassD");
     }

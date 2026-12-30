@@ -2,12 +2,9 @@ package com.github.unidbg.arm.backend.dynarmic;
 
 import com.github.unidbg.Emulator;
 import com.github.unidbg.arm.ARMEmulator;
+import com.github.unidbg.arm.Arm64Svc;
 import com.github.unidbg.arm.backend.BackendException;
 import com.github.unidbg.arm.backend.DynarmicBackend;
-import keystone.Keystone;
-import keystone.KeystoneArchitecture;
-import keystone.KeystoneEncoded;
-import keystone.KeystoneMode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import unicorn.Arm64Const;
@@ -32,9 +29,91 @@ public class DynarmicBackend64 extends DynarmicBackend {
         interruptHookNotifier.notifyCallSVC(this, ARMEmulator.EXCP_SWI, swi);
     }
 
+    /**
+     * The index of the register in a record of the step ring, and in what {@link Dynarmic#reg_read_batch64(long[])}
+     * reads: a w register has that of its x register. -1 for any other register.
+     */
+    private static int registerIndex(int regId) {
+        if (regId >= Arm64Const.UC_ARM64_REG_X0 && regId <= Arm64Const.UC_ARM64_REG_X28) {
+            return regId - Arm64Const.UC_ARM64_REG_X0;
+        }
+        if (regId >= Arm64Const.UC_ARM64_REG_W0 && regId <= Arm64Const.UC_ARM64_REG_W30) {
+            return regId - Arm64Const.UC_ARM64_REG_W0;
+        }
+        switch (regId) {
+            case Arm64Const.UC_ARM64_REG_X29:
+                return 29;
+            case Arm64Const.UC_ARM64_REG_LR:
+                return 30;
+            case Arm64Const.UC_ARM64_REG_SP:
+                return 31;
+            case Arm64Const.UC_ARM64_REG_PC:
+                return 32;
+            case Arm64Const.UC_ARM64_REG_NZCV:
+                return 33;
+            default:
+                return -1;
+        }
+    }
+
+    private static long registerValue(int regId, long value) {
+        return regId >= Arm64Const.UC_ARM64_REG_W0 && regId <= Arm64Const.UC_ARM64_REG_W30 ? value & 0xffffffffL : value;
+    }
+
+    /**
+     * A register as the step being replayed saw it.
+     */
+    private long recordedRegister(int regId) {
+        int index = registerIndex(regId);
+        if (index < 0) {
+            throw notRecorded(regId);
+        }
+        return registerValue(regId, recorded(index));
+    }
+
+    private IllegalStateException notRecorded(int regId) {
+        return new IllegalStateException("A replayed step has x0-x30, sp, pc and nzcv only, not regId=" + regId + ": " + replayedPc());
+    }
+
+    /**
+     * X0-X30, SP, PC and NZCV, as {@link #reg_read_batch(int[], long[])} last read them.
+     */
+    private final long[] registers = new long[Dynarmic.REGISTER_WORDS];
+
+    /**
+     * Reads those of X0-X30, SP, PC and NZCV with one native call, the others like {@link #reg_read(int)}.
+     */
+    @Override
+    public void reg_read_batch(int[] regIds, long[] values) throws BackendException {
+        boolean read = false;
+        for (int i = 0; i < regIds.length; i++) {
+            int regId = regIds[i];
+            if (replaying()) {
+                values[i] = recordedRegister(regId);
+                continue;
+            }
+            int index = registerIndex(regId);
+            if (index < 0) {
+                values[i] = reg_read(regId).longValue();
+                continue;
+            }
+            if (!read) {
+                dynarmic.reg_read_batch64(registers);
+                read = true;
+            }
+            values[i] = registerValue(regId, registers[index]);
+        }
+    }
+
     @Override
     public Number reg_read(int regId) throws BackendException {
+        if (replaying()) {
+            return recordedRegister(regId);
+        }
         try {
+            if (regId >= Arm64Const.UC_ARM64_REG_W0 && regId <= Arm64Const.UC_ARM64_REG_W30) { // The low half of the X register, as the trace reads it
+                return dynarmic.reg_read64(regId - Arm64Const.UC_ARM64_REG_W0) & 0xffffffffL;
+            }
             switch (regId) {
                 case Arm64Const.UC_ARM64_REG_X0:
                 case Arm64Const.UC_ARM64_REG_X1:
@@ -76,6 +155,14 @@ public class DynarmicBackend64 extends DynarmicBackend {
                     return dynarmic.reg_read_pc64();
                 case Arm64Const.UC_ARM64_REG_NZCV:
                     return dynarmic.reg_read_nzcv();
+                case Arm64Const.UC_ARM64_REG_TPIDR_EL0:
+                    return dynarmic.reg_read_tpidr_el0();
+                case Arm64Const.UC_ARM64_REG_TPIDRRO_EL0:
+                    return dynarmic.reg_read_tpidrro_el0();
+                case Arm64Const.UC_ARM64_REG_FPSR:
+                    return dynarmic.reg_read_fp(Dynarmic.FP_FPSR);
+                case Arm64Const.UC_ARM64_REG_FPCR:
+                    return dynarmic.reg_read_fp(Dynarmic.FP_FPCR);
                 default:
                     throw new DynarmicException("regId=" + regId);
             }
@@ -86,6 +173,7 @@ public class DynarmicBackend64 extends DynarmicBackend {
 
     @Override
     public void reg_write(int regId, Number value) throws BackendException {
+        checkNotReplaying("regId=" + regId);
         try {
             switch (regId) {
                 case Arm64Const.UC_ARM64_REG_X0:
@@ -128,6 +216,9 @@ public class DynarmicBackend64 extends DynarmicBackend {
                 case Arm64Const.UC_ARM64_REG_LR:
                     dynarmic.reg_write64(30, value.longValue());
                     break;
+                case Arm64Const.UC_ARM64_REG_PC:
+                    dynarmic.reg_write_pc(value.longValue());
+                    break;
                 case Arm64Const.UC_ARM64_REG_TPIDR_EL0:
                     dynarmic.reg_set_tpidr_el0(value.longValue());
                     break;
@@ -136,6 +227,12 @@ public class DynarmicBackend64 extends DynarmicBackend {
                     break;
                 case Arm64Const.UC_ARM64_REG_NZCV:
                     dynarmic.reg_set_nzcv(value.longValue());
+                    break;
+                case Arm64Const.UC_ARM64_REG_FPSR:
+                    dynarmic.reg_write_fp(Dynarmic.FP_FPSR, value.longValue());
+                    break;
+                case Arm64Const.UC_ARM64_REG_FPCR:
+                    dynarmic.reg_write_fp(Dynarmic.FP_FPCR, value.longValue());
                     break;
                 default:
                     throw new DynarmicException("regId=" + regId);
@@ -147,6 +244,9 @@ public class DynarmicBackend64 extends DynarmicBackend {
 
     @Override
     public byte[] reg_read_vector(int regId) throws BackendException {
+        if (replaying()) {
+            throw notRecorded(regId);
+        }
         try {
             if (regId >= Arm64Const.UC_ARM64_REG_Q0 && regId <= Arm64Const.UC_ARM64_REG_Q31) {
                 return dynarmic.reg_read_vector(regId - Arm64Const.UC_ARM64_REG_Q0);
@@ -160,6 +260,7 @@ public class DynarmicBackend64 extends DynarmicBackend {
 
     @Override
     public void reg_write_vector(int regId, byte[] vector) throws BackendException {
+        checkNotReplaying("regId=" + regId);
         try {
             if (vector.length != 16) {
                 throw new IllegalStateException("Invalid vector size");
@@ -176,10 +277,7 @@ public class DynarmicBackend64 extends DynarmicBackend {
     }
 
     @Override
-    protected byte[] addSoftBreakPoint(long address, int svcNumber, boolean thumb) {
-        try (Keystone keystone = new Keystone(KeystoneArchitecture.Arm64, KeystoneMode.LittleEndian)) {
-            KeystoneEncoded encoded = keystone.assemble("brk #" + svcNumber);
-            return encoded.getMachineCode();
-        }
+    protected byte[] addSoftBreakPoint(long address, boolean thumb) {
+        return Arm64Svc.assembleBrk(0);
     }
 }

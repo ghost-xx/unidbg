@@ -6,6 +6,8 @@ import com.github.unidbg.file.FileIO;
 import com.github.unidbg.file.linux.BaseAndroidFileIO;
 import com.github.unidbg.file.linux.IOConstants;
 import com.github.unidbg.file.linux.StatStructure;
+import com.github.unidbg.unix.IO;
+import com.github.unidbg.unix.UnixEmulator;
 import com.sun.jna.Pointer;
 
 import java.io.IOException;
@@ -43,7 +45,7 @@ public class NullFileIO extends BaseAndroidFileIO implements FileIO {
     }
 
     @Override
-    public int lseek(int offset, int whence) {
+    public long lseek(long offset, int whence) {
         return 0;
     }
 
@@ -67,6 +69,7 @@ public class NullFileIO extends BaseAndroidFileIO implements FileIO {
 
     @Override
     public int fstat(Emulator<?> emulator, StatStructure stat) {
+        stat.st_mode = IO.S_IFCHR | 0x1b6; // rw-rw-rw-
         stat.st_size = 0;
         stat.st_blksize = 0;
         stat.pack();
@@ -75,11 +78,16 @@ public class NullFileIO extends BaseAndroidFileIO implements FileIO {
 
     @Override
     public int ioctl(Emulator<?> emulator, long request, long argp) {
-        return 0;
+        return isTTY() ? 0 : -UnixEmulator.ENOTTY;
     }
 
     @Override
     public String toString() {
+        return path;
+    }
+
+    @Override
+    public String getPath() {
         return path;
     }
 }

@@ -4,23 +4,70 @@
 
 #include <linux/kvm.h>
 
-#include "khash.h"
 #include "com_github_unidbg_arm_backend_kvm_Kvm.h"
 
 #define REG_VBAR_EL1 0xf0000000LL
-#define MMIO_TRAP_ADDRESS 0x76543210LL
+// EL1's data, where SP_EL1 points, by the index of its words: see vectors.S
+#define CONTROL_ADDRESS (REG_VBAR_EL1 + 0x20000)
+#define CONTROL_ESR 2
+#define CONTROL_FAR 3
+#define CONTROL_ELR 4
+#define CONTROL_SPSR 5
+#define CONTROL_VECTOR 6
+#define CONTROL_TLBI 7
+#define CONTROL_RING_CUR 12
+// Two 32-bit halves, for the guest to leave with every step when either is nonzero: KvmBackend's, as it has something to
+// do at each, and the one of an emu_interrupt, which leaves for good at a step KvmBackend does not wait for
+#define CONTROL_EVERY_STEP (16 * 2)
+#define CONTROL_INTERRUPT (16 * 2 + 1)
+// Nonzero while an instruction a watchpoint stopped steps over the watchpoints: 1 when the guest recorded it, 2 when
+// the host reported it; then the MDSCR_EL1 the step exception after it restores
+#define CONTROL_STEP_OVER 18
+#define CONTROL_STEP_OVER_MDSCR 19
+// Nonzero for EL1 to load the watchpoints: how many, from CONTROL_WATCHPOINT on, DBGWVR<n>_EL1 and DBGWCR<n>_EL1 each
+#define CONTROL_WATCHPOINTS 20
+// Nonzero when the exception the trap reports is of an instruction stepping over the watchpoints, as CONTROL_STEP_OVER was
+#define CONTROL_STEPPED_OVER 21
+// Nonzero while CONTROL_SNAPSHOT holds the registers of EL0 the trap saved: x0-x30, then sp_el0, see snapshot in kvm.c
+#define CONTROL_SNAPSHOT_VALID 22
+// MDSCR_EL1 as the host has it, which EL1 would trap to read
+#define CONTROL_MDSCR 23
+#define CONTROL_SNAPSHOT 32
+#define CONTROL_SNAPSHOT_SP (CONTROL_SNAPSHOT + 31)
+#define CONTROL_WATCHPOINT 96
+// For the instructions that the CPU does not have, see undefined.c: v0-v31, and the tables of AES. EL1's stack is after them
+#define CONTROL_VECTORS 128
+#define CONTROL_AES_BOXES 192
+// The step ring, whose records vectors.S writes from its start
+#define STEP_RING_ADDRESS (REG_VBAR_EL1 + 0x100000)
+#define STEP_RECORD_SIZE 0x120
+// MDSCR_EL1.SS turns the software step on, which takes a step exception after the instruction EL0 returns to with
+// SPSR_EL1.SS set, and before it with SPSR_EL1.SS clear
+#define DBG_MDSCR_SS (1 << 0)
+// MDSCR_EL1.MDE turns the watchpoints on
+#define DBG_MDSCR_MDE (1 << 15)
+#define DBG_SPSR_SS (1 << 21)
+
+// vectors.S
+extern const char kvm_vectors[];
+extern const char kvm_leaving[];
+extern const char kvm_left[];
+// All of the code of EL1, the vectors first: the section kvm_el1
+extern const char __start_kvm_el1[] __attribute__((visibility("hidden")));
+extern const char __stop_kvm_el1[] __attribute__((visibility("hidden")));
+#define EL1_CODE_SIZE 0x4000
+// The trap's store, 16 bytes below SP_EL1, to a page stage 1 maps for EL1 and no region does
+#define MMIO_TRAP_ADDRESS (CONTROL_ADDRESS - 0x10)
+// The stage 1 tables KvmBackend writes, the level 1 table first
+#define STAGE1_TABLE_ADDRESS (REG_VBAR_EL1 + 0x2000000)
+// Past the vector table: does what the control page asks of EL1, then ERET, see vectors.S
+#define SYNC_STUB_ADDRESS (REG_VBAR_EL1 + 0x800)
 
 #define PAGE_TABLE_ADDRESS_SPACE_BITS 36
 #define PAGE_BITS 12 // 4k
 #define KVM_PAGE_SIZE (1UL << PAGE_BITS)
+#define TABLE_PART_BITS 9 // the entries of page_table in one page of the host, or part of one
 #define KVM_PAGE_MASK (KVM_PAGE_SIZE-1)
-
-typedef struct memory_page {
-  void *addr;
-  int perms;
-} *t_memory_page;
-
-KHASH_MAP_INIT_INT64(memory, t_memory_page)
 
 #define ARM64_CORE_REG(x)	(KVM_REG_ARM64 | KVM_REG_SIZE_U64 | \
 				 KVM_REG_ARM_CORE | KVM_REG_ARM_CORE_REG(x))
@@ -76,10 +123,15 @@ typedef enum {
     HV_SYS_REG_ELR_EL1 = ARM64_CORE_REG(elr_el1),
     HV_SYS_REG_SPSR_EL1 = ARM64_CORE_REG(spsr[0]),
     HV_SYS_REG_MIDR_EL1 = ARM64_SYS_REG(3, 0, 0, 0, 0),
+    HV_SYS_REG_ID_AA64PFR0_EL1 = ARM64_SYS_REG(3, 0, 0, 4, 0),
     HV_SYS_REG_ID_AA64MMFR0_EL1 = ARM64_SYS_REG(3, 0, 0, 7, 0),
     HV_SYS_REG_ID_AA64MMFR2_EL1 = ARM64_SYS_REG(3, 0, 0, 7, 2),
-    HV_SYS_REG_ID_AA64DFR0_EL1 = ARM64_SYS_REG(0, 5, 3, 0, 0),
+    HV_SYS_REG_ID_AA64DFR0_EL1 = ARM64_SYS_REG(3, 0, 0, 5, 0),
+    HV_SYS_REG_MDSCR_EL1 = ARM64_SYS_REG(2, 0, 0, 2, 2),
     HV_SYS_REG_SCTLR_EL1 = ARM64_SYS_REG(3, 0, 1, 0, 0),
+    HV_SYS_REG_TTBR0_EL1 = ARM64_SYS_REG(3, 0, 2, 0, 0),
+    HV_SYS_REG_TCR_EL1 = ARM64_SYS_REG(3, 0, 2, 0, 2),
+    HV_SYS_REG_MAIR_EL1 = ARM64_SYS_REG(3, 0, 10, 2, 0),
     HV_SYS_REG_CPACR_EL1 = ARM64_SYS_REG(3, 0, 1, 0, 2),
     HV_SYS_REG_ESR_EL1 = ARM64_SYS_REG(3, 0, 5, 2, 0),
     HV_SYS_REG_FAR_EL1 = ARM64_SYS_REG(3, 0, 6, 0, 0),
@@ -91,6 +143,8 @@ typedef enum {
     HV_SYS_REG_CNTV_CVAL_EL0 = ARM64_SYS_REG(3, 3, 14, 3, 2),
     HV_SYS_REG_FPEXC32_EL2 = ARM64_SYS_REG(3, 4, 5, 3, 0),
 } hv_sys_reg_t;
+
+// The value and control registers of watchpoint n
 
 typedef enum {
     HV_SIMD_FP_REG_Q0 = ARM64_FP_REG(fp_regs.vregs[0]),
@@ -149,8 +203,10 @@ hv_return_t hv_vcpu_set_simd_fp_reg(hv_vcpu_t vcpu, hv_simd_fp_reg_t reg, hv_sim
 #define PSR_AA32_I_BIT          0x00000080
 #define PSR_AA32_A_BIT          0x00000100
 #define PSR_AA32_E_BIT          0x00000200
+#define PSR_AA32_IT_MASK        0x0600fc00
 
-typedef struct context64 {
+// The registers of a task, of either guest: an AArch32 one has its registers in the low ones of an AArch64 one
+typedef struct context {
     uint64_t registers[31];
     hv_simd_fp_uchar16_t fp_registers[32];
     uint64_t pc;
@@ -158,10 +214,13 @@ typedef struct context64 {
     uint64_t fpcr;
     uint64_t fpsr;
     uint64_t cpsr;
+    // The pc and the pstate of EL0, where its last exception left them, which emu_start and Java read
+    uint64_t elr_el1;
+    uint64_t spsr_el1;
     uint64_t cpacr_el1;
     uint64_t tpidr_el0;
     uint64_t tpidrro_el0;
-} *t_context64;
+} *t_context;
 
 /*
 typedef struct {

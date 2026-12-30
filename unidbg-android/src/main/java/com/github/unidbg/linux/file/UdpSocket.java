@@ -3,40 +3,38 @@ package com.github.unidbg.linux.file;
 import com.github.unidbg.Emulator;
 import com.github.unidbg.arm.backend.Backend;
 import com.github.unidbg.file.FileIO;
-import com.github.unidbg.linux.struct.IFConf;
-import com.github.unidbg.linux.struct.IFReq;
-import com.github.unidbg.pointer.UnidbgPointer;
+import com.github.unidbg.file.linux.IOConstants;
 import com.github.unidbg.unix.UnixEmulator;
-import com.github.unidbg.unix.struct.SockAddr;
-import com.github.unidbg.utils.Inspector;
+import com.github.unidbg.unix.file.MulticastGroups;
+import com.github.unidbg.unix.file.SocketErrors;
+import com.github.unidbg.unix.file.UdpChannel;
 import com.sun.jna.Pointer;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.net.DatagramSocket;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.SocketException;
-import java.nio.BufferOverflowException;
-import java.util.Arrays;
+import java.net.StandardSocketOptions;
 import java.util.List;
-import java.util.Objects;
+import java.util.stream.Collectors;
 
-public class UdpSocket extends SocketIO implements FileIO {
-
-    private static final Logger log = LoggerFactory.getLogger(UdpSocket.class);
+public class UdpSocket extends InetSocketIO implements FileIO {
 
     private final Emulator<?> emulator;
-    private final DatagramSocket datagramSocket;
+    private final UdpChannel channel;
+    private final MulticastGroups groups;
 
     public UdpSocket(Emulator<?> emulator) {
+        this(emulator, AF_INET);
+    }
+
+    /**
+     * @throws UnsupportedOperationException for AF_INET6 when the host has no IPv6
+     */
+    public UdpSocket(Emulator<?> emulator, short family) {
+        super(family, SOCK_DGRAM, IPPROTO_UDP);
         this.emulator = emulator;
-        try {
-            this.datagramSocket = new DatagramSocket();
-        } catch (SocketException e) {
-            throw new IllegalStateException(e);
-        }
+        this.channel = new UdpChannel(family != AF_INET);
+        this.groups = new MulticastGroups(channel, this::getLinks, false);
         if (emulator.getSyscallHandler().isVerbose()) {
             System.out.printf("Udp opened '%s' from %s%n", this, emulator.getContext().getLRPointer());
         }
@@ -44,240 +42,286 @@ public class UdpSocket extends SocketIO implements FileIO {
 
     @Override
     public String toString() {
-        return datagramSocket.toString();
+        return channel.toString();
     }
 
     @Override
     public void close() {
-        this.datagramSocket.close();
+        channel.close();
     }
 
     @Override
-    protected int connect_ipv6(Pointer addr, int addrlen) {
-        if (log.isDebugEnabled()) {
-            byte[] data = addr.getByteArray(0, addrlen);
-            Inspector.inspect(data, "addr");
-        }
-
-        int sa_family = addr.getShort(0);
-        if (sa_family != AF_INET6) {
-            throw new AbstractMethodError("sa_family=" + sa_family);
-        }
-
-        try {
-            int port = Short.reverseBytes(addr.getShort(2)) & 0xffff;
-            InetSocketAddress address = new InetSocketAddress(InetAddress.getByAddress(addr.getByteArray(4, 16)), port);
-            datagramSocket.connect(address);
-            return 0;
-        } catch (IOException e) {
-            log.debug("connect ipv6 failed", e);
-            emulator.getMemory().setErrno(UnixEmulator.ECONNREFUSED);
-            return -1;
-        }
+    protected int bind(InetSocketAddress address) throws IOException {
+        return channel.bind(address);
     }
 
     @Override
-    protected int connect_ipv4(Pointer addr, int addrlen) {
-        if (log.isDebugEnabled()) {
-            byte[] data = addr.getByteArray(0, addrlen);
-            Inspector.inspect(data, "addr");
-        }
-
-        int sa_family = addr.getShort(0);
-        if (sa_family != AF_INET) {
-            throw new AbstractMethodError("sa_family=" + sa_family);
-        }
-
-        try {
-            int port = Short.reverseBytes(addr.getShort(2)) & 0xffff;
-            InetSocketAddress address = new InetSocketAddress(InetAddress.getByAddress(addr.getByteArray(8, 4)), port);
-            datagramSocket.connect(address);
-            return 0;
-        } catch (IOException e) {
-            log.debug("connect ipv4 failed", e);
-            emulator.getMemory().setErrno(UnixEmulator.ECONNREFUSED);
-            return -1;
-        }
+    protected int connect(InetSocketAddress address) throws IOException {
+        return channel.connect(address);
     }
 
     @Override
-    protected InetSocketAddress getLocalSocketAddress() {
-        return (InetSocketAddress) datagramSocket.getLocalSocketAddress();
+    protected InetSocketAddress getLocalSocketAddress() throws IOException {
+        return channel.getLocalAddress();
     }
+
+    @Override
+    protected InetSocketAddress getRemoteSocketAddress() throws IOException {
+        return channel.getRemoteAddress();
+    }
+
+    private boolean inputEnded, outputEnded;
+
+    /**
+     * Takes effect also when it fails because there is no peer.
+     */
+    @Override
+    public int shutdown(int how) {
+        if (how < SHUT_RD || how > SHUT_RDWR) {
+            return -UnixEmulator.EINVAL;
+        }
+        inputEnded |= how != SHUT_WR;
+        outputEnded |= how != SHUT_RD;
+        return channel.isConnected() ? 0 : -UnixEmulator.ENOTCONN;
+    }
+
+    private static final int MAX_DATAGRAM_SIZE = 65507;
+
+    private boolean corked;
+    private ByteArrayOutputStream pending; // what waits for the rest of its datagram, null for nothing
+    private InetSocketAddress pendingAddress; // null for the peer
 
     @Override
     public int write(byte[] data) {
-        throw new AbstractMethodError();
-    }
-
-    @Override
-    public int read(Backend backend, Pointer buffer, int count) {
-        throw new AbstractMethodError();
-    }
-
-    @Override
-    public FileIO dup2() {
-        return new UdpSocket(emulator);
+        return send(data, false, null);
     }
 
     @Override
     public int sendto(byte[] data, int flags, Pointer dest_addr, int addrlen) {
-        if (addrlen != 16) {
-            throw new IllegalStateException("addrlen=" + addrlen);
+        if ((flags & MSG_OOB) != 0) {
+            return -UnixEmulator.EOPNOTSUPP;
         }
-
-        if (log.isDebugEnabled()) {
-            byte[] addr = dest_addr.getByteArray(0, addrlen);
-            Inspector.inspect(addr, "addr");
+        if ((flags & ~(IGNORED_SEND_FLAGS | MSG_MORE)) != 0) {
+            return super.sendto(data, flags, dest_addr, addrlen); // throws
         }
-
-        int sa_family = dest_addr.getInt(0);
-        if (sa_family != AF_INET) {
-            throw new AbstractMethodError("sa_family=" + sa_family);
+        if (dest_addr != null && addrlen == 0) {
+            return -UnixEmulator.EINVAL;
         }
-
         try {
-            InetAddress address = InetAddress.getByAddress(dest_addr.getByteArray(4, 4));
-            throw new UnsupportedOperationException("address=" + address);
+            return send(data, (flags & MSG_MORE) != 0, dest_addr == null ? null : getAddress(dest_addr, dest_addr.getShort(0)));
         } catch (IOException e) {
-            log.debug("sendto failed", e);
-            emulator.getMemory().setErrno(UnixEmulator.EACCES);
-            return -1;
+            return -SocketErrors.getErrno(e);
         }
     }
 
-    @Override
-    protected void setKeepAlive(int keepAlive) {
-        throw new AbstractMethodError();
-    }
-
-    @Override
-    protected void setSendBufferSize(int size) {
-        throw new AbstractMethodError();
-    }
-
-    @Override
-    protected void setReceiveBufferSize(int size) {
-        throw new AbstractMethodError();
-    }
-
-    @Override
-    protected void setReuseAddress(int reuseAddress) {
-        throw new AbstractMethodError();
-    }
-
-    @Override
-    protected void setTcpNoDelay(int tcpNoDelay) {
-        throw new AbstractMethodError();
-    }
-
-    @Override
-    protected int getTcpNoDelay() {
-        throw new AbstractMethodError();
-    }
-
-    @Override
-    public int ioctl(Emulator<?> emulator, long request, long argp) {
-        if (request == SIOCGIFCONF) {
-            return getIFaceList(emulator, argp);
+    /**
+     * @param more    whether the next send adds to the same datagram
+     * @param address null for the peer
+     */
+    private int send(byte[] data, boolean more, InetSocketAddress address) {
+        if (outputEnded) {
+            return -UnixEmulator.EPIPE;
         }
-        if (request == SIOCGIFFLAGS) {
-            return getIFaceFlags(emulator, argp);
+        boolean waits = more || corked;
+        if (pending == null && !waits) {
+            return sendNow(data, address);
         }
-        if (request == SIOCGIFNAME) {
-            return getIFaceName(emulator, argp);
-        }
-
-        return super.ioctl(emulator, request, argp);
-    }
-
-    private int getIFaceList(Emulator<?> emulator, long argp) {
-        try {
-            List<NetworkIF> list = getNetworkIFs(emulator);
-            IFConf conf = IFConf.create(emulator, UnidbgPointer.pointer(emulator, argp));
-            Pointer ifcu_req = UnidbgPointer.pointer(emulator, conf.getIfcuReq());
-            IFReq ifReq = IFReq.createIFReq(emulator, ifcu_req);
-            if (list.size() * ifReq.size() > conf.ifc_len) {
-                throw new BufferOverflowException();
+        if (pending == null) {
+            if (address == null && !channel.isConnected()) {
+                return -UnixEmulator.EDESTADDRREQ;
             }
+            pending = new ByteArrayOutputStream();
+            pendingAddress = address;
+        }
+        if (pending.size() + data.length > MAX_DATAGRAM_SIZE) {
+            pending = null; // all of it is lost
+            return -UnixEmulator.EMSGSIZE;
+        }
+        pending.write(data, 0, data.length);
+        return waits ? data.length : Math.min(sendPending(), data.length);
+    }
 
-            conf.ifc_len = list.size() * ifReq.size();
-            conf.pack();
+    private int sendPending() {
+        byte[] data = pending.toByteArray();
+        pending = null;
+        return sendNow(data, pendingAddress);
+    }
 
-            Pointer pointer = Objects.requireNonNull(ifcu_req);
-            for (NetworkIF networkIF : list) {
-                ifReq = IFReq.createIFReq(emulator, pointer);
-                ifReq.setName(networkIF.ifName);
-                ifReq.pack();
+    private int sendNow(byte[] data, InetSocketAddress address) {
+        return address == null ? channel.write(data) : channel.send(data, address);
+    }
 
-                SockAddr sockAddr = new SockAddr(ifReq.getAddrPointer());
-                sockAddr.sin_family = AF_INET;
-                sockAddr.sin_port = 0;
-                sockAddr.sin_addr = Arrays.copyOf(networkIF.ipv4.getAddress(), IPV4_ADDR_LEN - 4);
-                sockAddr.pack();
-
-                pointer = pointer.share(ifReq.size());
-            }
-
-            return 0;
-        } catch (SocketException e) {
-            throw new IllegalStateException(e);
+    @Override
+    protected void setCork(int cork) {
+        corked = cork != 0;
+        if (!corked && pending != null) {
+            sendPending();
         }
     }
 
-    protected int getIFaceFlags(Emulator<?> emulator, long argp) {
-        IFReq req = IFReq.createIFReq(emulator, UnidbgPointer.pointer(emulator, argp));
-        req.unpack();
-        String ifName = new String(req.ifrn_name).trim();
-        if (log.isDebugEnabled()) {
-            log.debug("get iface flags: {}", ifName);
-        }
-        NetworkIF selected = null;
-        try {
-            for (NetworkIF networkIF : getNetworkIFs(emulator)) {
-                if (ifName.equals(networkIF.ifName)) {
-                    selected = networkIF;
-                    break;
-                }
-            }
-        } catch (SocketException e) {
-            throw new IllegalStateException(e);
-        }
-        if (selected == null) {
-            throw new UnsupportedOperationException("getIFaceFlags: " + ifName);
-        }
-        Pointer ptr = req.getAddrPointer();
-        int flags = IFF_UP | IFF_RUNNING;
-        if (selected.isLoopback()) {
-            flags |= IFF_LOOPBACK;
-        } else if(selected.broadcast != null) {
-            flags |= IFF_BROADCAST;
-            flags |= IFF_MULTICAST;
-        }
-        ptr.setShort(0, (short) flags);
-        return 0;
+    @Override
+    public boolean canRead() {
+        return channel.canRead() || inputEnded;
     }
 
-    protected int getIFaceName(Emulator<?> emulator, long argp) {
-        IFReq req = IFReq.createIFReq(emulator, UnidbgPointer.pointer(emulator, argp));
-        Pointer ptr = req.getAddrPointer();
-        int ifindex = ptr.getInt(0);
-        if (log.isDebugEnabled()) {
-            log.debug("get iface name: {}", ifindex);
-        }
-        try {
-            List<NetworkIF> list = getNetworkIFs(emulator);
-            for (NetworkIF networkIF : list) {
-                if (ifindex == networkIF.index) {
-                    req.setName(networkIF.ifName);
-                    req.pack();
-                    return 0;
-                }
-            }
-            throw new IllegalStateException("ifindex=" + ifindex);
-        } catch (SocketException e) {
-            throw new IllegalStateException(e);
-        }
+    /**
+     * The end of the input is only told to a receive that waits.
+     */
+    @Override
+    public int checkReceive(int flags) {
+        return (flags & MSG_DONTWAIT) != 0 && !channel.canRead() ? -UnixEmulator.EAGAIN : super.checkReceive(flags);
     }
 
+    @Override
+    public int getPollEvents() {
+        int events = super.getPollEvents();
+        if (channel.hasError()) {
+            events = events & ~POLLIN | POLLERR;
+        }
+        if (inputEnded) {
+            events |= outputEnded ? POLLIN | POLLRDHUP | POLLHUP : POLLIN | POLLRDHUP;
+        }
+        return events;
+    }
+
+    @Override
+    protected int takeError() {
+        return channel.takeError();
+    }
+
+    @Override
+    public boolean hasMessages() {
+        return true;
+    }
+
+    /**
+     * The size of the next datagram.
+     */
+    @Override
+    protected int available() {
+        return Math.max(channel.available(), 0);
+    }
+
+    @Override
+    public long getTotalInput() {
+        return channel.getTotalInput();
+    }
+
+    @Override
+    public int read(Backend backend, Pointer buffer, int count) {
+        return receive(buffer, count, 0, null, null);
+    }
+
+    @Override
+    public int recvfrom(Backend backend, Pointer buf, int len, int flags, Pointer src_addr, Pointer addrlen) {
+        return receive(buf, len, flags, src_addr, addrlen);
+    }
+
+    /**
+     * Reads one datagram. What does not fit into the buffer is lost.
+     */
+    private int receive(Pointer buf, int len, int flags, Pointer src_addr, Pointer addrlen) {
+        boolean nonBlock = (oflags & IOConstants.O_NONBLOCK) != 0;
+        if (inputEnded && !channel.canRead()) { // what comes nevertheless can still be received
+            return nonBlock ? -UnixEmulator.EAGAIN : 0;
+        }
+        UdpChannel.Datagram datagram = channel.receive((flags & MSG_PEEK) != 0, nonBlock, getReceiveTimeout());
+        if (datagram.getError() != 0) {
+            return datagram.getError();
+        }
+        int size = datagram.copyTo(buf, len);
+        if (src_addr != null) {
+            fillAddress(datagram.getSource(), src_addr, addrlen);
+        }
+        return (flags & MSG_TRUNC) != 0 ? datagram.length() : size;
+    }
+
+    @Override
+    protected void setSendBufferSize(int size) throws IOException {
+        channel.setOption(StandardSocketOptions.SO_SNDBUF, size);
+    }
+
+    @Override
+    protected void setReceiveBufferSize(int size) throws IOException {
+        channel.setOption(StandardSocketOptions.SO_RCVBUF, size);
+    }
+
+    @Override
+    protected void setReuseAddress(int reuseAddress) throws IOException {
+        channel.setOption(StandardSocketOptions.SO_REUSEADDR, reuseAddress != 0);
+    }
+
+    @Override
+    protected void setBroadcast(int broadcast) throws IOException {
+        channel.setOption(StandardSocketOptions.SO_BROADCAST, broadcast != 0);
+    }
+
+    @Override
+    protected void setMulticastHops(int hops) throws IOException {
+        channel.setOption(StandardSocketOptions.IP_MULTICAST_TTL, hops);
+    }
+
+    @Override
+    protected void setMulticastLoop(boolean loop) throws IOException {
+        channel.setOption(StandardSocketOptions.IP_MULTICAST_LOOP, loop);
+    }
+
+    private List<MulticastGroups.Link> getLinks() throws IOException {
+        return getNetworkIFs(emulator).stream().map(networkIF -> new MulticastGroups.Link(networkIF.index, networkIF.ipv4)).collect(Collectors.toList());
+    }
+
+    private static final int IP_MULTICAST_IF = 32;
+    private static final int IP_ADD_MEMBERSHIP = 35;
+    private static final int IP_DROP_MEMBERSHIP = 36;
+    private static final int IPV6_MULTICAST_IF = 17;
+    private static final int IPV6_JOIN_GROUP = 20;
+    private static final int IPV6_LEAVE_GROUP = 21;
+    private static final int MCAST_JOIN_GROUP = 42; // these two of both levels
+    private static final int MCAST_LEAVE_GROUP = 45;
+
+    @Override
+    byte[] getStruct(int level, int optname) {
+        if (level == IPPROTO_IP && optname == IP_MULTICAST_IF) {
+            return groups.getSenderAddress();
+        }
+        return level == SocketOptions.IPPROTO_IPV6 && optname == IPV6_MULTICAST_IF ? SocketOptions.toBytes(groups.getSenderIndex()) : null;
+    }
+
+    @Override
+    Integer setStruct(int level, int optname, Pointer optval, int optlen) throws IOException {
+        if (optname == MCAST_JOIN_GROUP || optname == MCAST_LEAVE_GROUP) {
+            return changeGroup(optname == MCAST_JOIN_GROUP, optval, optlen);
+        }
+        if (level == IPPROTO_IP) {
+            switch (optname) {
+                case IP_MULTICAST_IF:
+                    return groups.setSender(optval, optlen);
+                case IP_ADD_MEMBERSHIP:
+                case IP_DROP_MEMBERSHIP:
+                    return groups.changeIp(optname == IP_ADD_MEMBERSHIP, optval, optlen);
+            }
+            return null;
+        }
+        switch (optname) {
+            case IPV6_MULTICAST_IF:
+                return optlen < 4 ? -UnixEmulator.EINVAL : groups.setSender(optval.getInt(0));
+            case IPV6_JOIN_GROUP:
+            case IPV6_LEAVE_GROUP:
+                return groups.changeIp6(optname == IPV6_JOIN_GROUP, optval, optlen);
+        }
+        return null;
+    }
+
+    private static final int SOCKADDR_STORAGE_SIZE = 128;
+
+    /**
+     * @param value a struct group_req: the index of the interface, and the address of the group at a multiple of the size of a pointer
+     */
+    private int changeGroup(boolean join, Pointer value, int size) throws IOException {
+        int offset = emulator.getPointerSize();
+        if (size < offset + SOCKADDR_STORAGE_SIZE) {
+            return -UnixEmulator.EINVAL;
+        }
+        return groups.change(join, getAddress(value.share(offset), value.getShort(offset)).getAddress(), value.getInt(0));
+    }
 }

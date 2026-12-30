@@ -26,11 +26,11 @@
 
 @implementation AVCaptureDeviceFormat
 - (CMTime)minExposureDuration {
-  const CMTime time = { 10000, 4000 };
+  const CMTime time = { 10000, 4000, kCMTimeFlags_Valid };
   return time;
 }
 - (CMTime)maxExposureDuration {
-  const CMTime time = { 10000, 2000 };
+  const CMTime time = { 10000, 2000, kCMTimeFlags_Valid };
   return time;
 }
 - (BOOL) isVideoStabilizationModeSupported:(AVCaptureVideoStabilizationMode) videoStabilizationMode {
@@ -60,3 +60,17 @@
   return array;
 }
 @end
+
+// For the library of Swift
+#define ERROR_CONSTANT(name) NSString *const name = @#name
+ERROR_CONSTANT(AVFoundationErrorDomain);
+ERROR_CONSTANT(AVErrorDeviceKey);
+ERROR_CONSTANT(AVErrorFileSizeKey);
+ERROR_CONSTANT(AVErrorFileTypeKey);
+ERROR_CONSTANT(AVErrorMediaSubTypeKey);
+ERROR_CONSTANT(AVErrorMediaTypeKey);
+ERROR_CONSTANT(AVErrorPersistentTrackIDKey);
+ERROR_CONSTANT(AVErrorPIDKey);
+ERROR_CONSTANT(AVErrorPresentationTimeStampKey);
+ERROR_CONSTANT(AVErrorRecordingSuccessfullyFinishedKey);
+ERROR_CONSTANT(AVErrorTimeKey);

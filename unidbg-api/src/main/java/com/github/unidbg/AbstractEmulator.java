@@ -1,18 +1,21 @@
 package com.github.unidbg;
 
+import capstone.api.Instruction;
 import com.github.unidbg.arm.ARMSvcMemory;
 import com.github.unidbg.arm.backend.Backend;
 import com.github.unidbg.arm.backend.BackendFactory;
+import com.github.unidbg.arm.backend.GuestFaultException;
 import com.github.unidbg.arm.backend.ReadHook;
 import com.github.unidbg.arm.backend.WriteHook;
 import com.github.unidbg.arm.context.RegisterContext;
-import com.github.unidbg.debugger.DebugServer;
 import com.github.unidbg.debugger.Debugger;
 import com.github.unidbg.debugger.DebuggerType;
 import com.github.unidbg.debugger.gdb.GdbStub;
+import com.github.unidbg.debugger.gdb.LldbServer;
 import com.github.unidbg.debugger.ida.AndroidServer;
 import com.github.unidbg.file.FileSystem;
 import com.github.unidbg.file.NewFileIO;
+import com.github.unidbg.ktr.KtrTracer;
 import com.github.unidbg.listener.TraceCodeListener;
 import com.github.unidbg.listener.TraceReadListener;
 import com.github.unidbg.listener.TraceSystemMemoryWriteListener;
@@ -25,21 +28,23 @@ import com.github.unidbg.spi.Dlfcn;
 import com.github.unidbg.thread.*;
 import com.github.unidbg.unix.UnixSyscallHandler;
 import com.github.unidbg.utils.Inspector;
+import com.github.unidbg.utils.LeftoverLibraries;
 import com.sun.jna.Pointer;
-import org.apache.commons.io.FileUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import unicorn.Arm64Const;
 import unicorn.ArmConst;
 
 import java.io.*;
-import java.lang.management.ManagementFactory;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Stack;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * abstract emulator
@@ -50,11 +55,13 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
 
     private static final Logger log = LoggerFactory.getLogger(AbstractEmulator.class);
 
+    static {
+        LeftoverLibraries.delete();
+    }
+
     public static final long DEFAULT_TIMEOUT = 0;
 
     protected final Backend backend;
-
-    private final int pid;
 
     protected long timeout = DEFAULT_TIMEOUT;
 
@@ -71,12 +78,8 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
         super();
         this.family = family;
 
-        File targetDir = new File("target");
-        if (!targetDir.exists()) {
-            targetDir = FileUtils.getTempDirectory();
-        }
         if (rootDir == null) {
-            rootDir = new File(targetDir, FileSystem.DEFAULT_ROOT_FS);
+            rootDir = new File(UnidbgHome.getDirectory(), FileSystem.DEFAULT_ROOT_FS);
         }
         if (rootDir.isFile()) {
             throw new IllegalArgumentException("rootDir must be directory: " + rootDir);
@@ -89,30 +92,24 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
         this.processName = processName == null ? "unidbg" : processName;
         this.registerContext = createRegisterContext(backend);
 
-        String name = ManagementFactory.getRuntimeMXBean().getName();
-        String pid = name.split("@")[0];
-        this.pid = Integer.parseInt(pid) & 0x7fff;
-
         this.svcMemory = new ARMSvcMemory(svcBase, svcSize, this);
         this.threadDispatcher = createThreadDispatcher();
 
         this.backend.onInitialize();
     }
 
+    /**
+     * Below <code>~/.unidbg/rootfs</code>, see {@link UnidbgHome}.
+     *
+     * @param name of the app, for a root directory of its own
+     */
+    public static File getRootDir(String name) {
+        return new File(UnidbgHome.getDirectory(), "rootfs/" + name);
+    }
+
     protected ThreadDispatcher createThreadDispatcher() {
         return new UniThreadDispatcher(this);
     }
-
-    @Override
-    public final int getPageAlign() {
-        int pageSize = backend.getPageSize();
-        if (pageSize == 0) {
-            pageSize = getPageAlignInternal();
-        }
-        return pageSize;
-    }
-
-    protected abstract int getPageAlignInternal();
 
     @Override
     public Family getFamily() {
@@ -173,8 +170,14 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
             case GDB_SERVER:
                 debugger = new GdbStub(this);
                 break;
-            case ANDROID_SERVER_V7:
-                debugger = new AndroidServer(this, DebugServer.IDA_PROTOCOL_VERSION_V7);
+            case LLDB_SERVER:
+                debugger = new LldbServer(this);
+                break;
+            case ANDROID_SERVER_V9_5:
+                debugger = new AndroidServer(this, AndroidServer.IDA_PROTOCOL_VERSION_V9_5);
+                break;
+            case ANDROID_SERVER_V9_1:
+                debugger = new AndroidServer(this, AndroidServer.IDA_PROTOCOL_VERSION_V9_1);
                 break;
             case CONSOLE:
             default:
@@ -194,7 +197,7 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
 
     @Override
     public int getPid() {
-        return pid;
+        return threadDispatcher.getProcesses().getCurrent().getPid();
     }
 
     @Override
@@ -204,8 +207,11 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
 
     @Override
     public TraceHook traceRead(long begin, long end, TraceReadListener listener) {
-        TraceMemoryHook hook = new TraceMemoryHook(true);
-        if (listener != null) {
+        TraceMemoryHook hook;
+        if (listener == null) {
+            hook = new TraceMemoryHook.Replayable(true);
+        } else { // A listener may do what a replayed access cannot
+            hook = new TraceMemoryHook(true);
             hook.traceReadListener = listener;
         }
         backend.hook_add_new((ReadHook) hook, begin, end, this);
@@ -269,8 +275,11 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
 
     @Override
     public TraceHook traceWrite(long begin, long end, TraceWriteListener listener) {
-        TraceMemoryHook hook = new TraceMemoryHook(false);
-        if (listener != null) {
+        TraceMemoryHook hook;
+        if (listener == null) {
+            hook = new TraceMemoryHook.Replayable(false);
+        } else { // A listener may do what a replayed access cannot
+            hook = new TraceMemoryHook(false);
             hook.traceWriteListener = listener;
         }
         backend.hook_add_new((WriteHook) hook, begin, end, this);
@@ -305,8 +314,23 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
     }
 
     @Override
+    public TraceHook traceKtr(Module module, File ktrFile) {
+        return KtrTracer.trace(this, module, ktrFile);
+    }
+
+    @Override
     public void setTimeout(long timeout) {
         this.timeout = timeout;
+    }
+
+    /**
+     * Any thread may ask.
+     *
+     * @return whether the debugger waits for its user
+     */
+    public final boolean isDebugging() {
+        Debugger debugger = this.debugger;
+        return debugger != null && debugger.isDebugging();
     }
 
     private boolean running;
@@ -329,26 +353,108 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
         if (main == null) {
             return false;
         } else {
-            Memory memory = getMemory();
-            long spBackup = memory.getStackPoint();
-            try {
-                threadDispatcher.runMainForResult(main);
-            } finally {
-                memory.setStackPoint(spBackup);
-            }
+            callGuest(() -> threadDispatcher.runMainForResult(main));
             return true;
         }
     }
 
-    protected final Number runMainForResult(MainTask task) {
-        notifyMcpExecutionStarted(task.getAddress());
+    private final Map<Long, Instruction[]> disassembleCache = new HashMap<>();
+
+    /**
+     * @return the instructions at an address, disassembled again only when the code is not that of the last time.
+     */
+    protected final Instruction[] disassembleCached(long address, int size, boolean thumb) {
+        byte[] code = backend.mem_read(address, size);
+        Instruction[] insns = disassembleCache.get(address);
+        if (insns == null || !Arrays.equals(code, getCode(insns))) {
+            insns = disassemble(address, code, thumb, 0);
+            disassembleCache.put(address, insns);
+        }
+        return insns;
+    }
+
+    private static byte[] getCode(Instruction[] insns) {
+        ByteArrayOutputStream code = new ByteArrayOutputStream();
+        for (Instruction insn : insns) {
+            byte[] bytes = insn.getBytes();
+            code.write(bytes, 0, bytes.length);
+        }
+        return code.toByteArray();
+    }
+
+    /**
+     * @return what an address stands for that nothing is mapped at, to name it when an access fails, or null.
+     */
+    protected String describeUnmapped(long address) {
+        return null;
+    }
+
+    /**
+     * What a function may keep below its stack pointer: 128 bytes on iOS, nothing on Android.
+     */
+    private static final int RED_ZONE = 128;
+
+    /**
+     * @param sp the stack pointer of code that waits
+     * @return where the stack begins for what runs on top of it
+     */
+    public static long getStackPointBelow(long sp) {
+        return (sp - RED_ZONE) & -16L;
+    }
+
+    /**
+     * The thread whose call into the guest has not returned yet.
+     */
+    private final AtomicReference<Thread> caller = new AtomicReference<>();
+
+    private RuntimeException failure;
+
+    @Override
+    public final RuntimeException getFailure() {
+        return failure;
+    }
+
+    @Override
+    public final <V> V callGuest(Supplier<V> call) {
+        Thread thread = Thread.currentThread();
+        if (caller.compareAndSet(null, thread)) {
+            failure = null;
+            try {
+                return call.get();
+            } finally {
+                caller.set(null);
+            }
+        }
+        Thread caller = this.caller.get();
+        if (caller != thread) {
+            throw new IllegalStateException(thread + " calls the emulator while " + caller + " does. An emulator takes one call at a time: synchronize the calls, or give each thread an emulator, as with WorkerPoolFactory");
+        }
+        if (!running) {
+            return call.get();
+        }
+
         Memory memory = getMemory();
         long spBackup = memory.getStackPoint();
+        long sp = getContext().getStackPointer().peer;
+        threadDispatcher.endRun();
+        Runnable resume = backend.suspendRun();
+        running = false;
         try {
-            return getThreadDispatcher().runMainForResult(task);
+            memory.setStackPoint(getStackPointBelow(sp));
+            return threadDispatcher.callGuest(call);
         } finally {
             memory.setStackPoint(spBackup);
+            resume.run(); // after the stack point, which is the register too
+            running = true;
+            threadDispatcher.beginRun();
         }
+    }
+
+    protected final Number runMainForResult(MainTask task) {
+        return callGuest(() -> {
+            notifyMcpExecutionStarted(task.getAddress());
+            return threadDispatcher.runMainForResult(task);
+        });
     }
 
     private void notifyMcpExecutionStarted(long address) {
@@ -358,12 +464,11 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
     }
 
     /**
-     * @return <code>null</code>表示执行未完成，需要线程调度
+     * @return null when the code is not at its end: it waits, or others have their turn
      */
     public final Number emulate(long begin, long until) throws PopContextException {
         if (running) {
-            backend.emu_stop();
-            throw new IllegalStateException("running");
+            throw new IllegalStateException("The guest runs already: what it calls has to use callGuest for others to run");
         }
         if (is32Bit()) {
             begin &= 0xffffffffL;
@@ -388,7 +493,15 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
                 });
                 Runtime.getRuntime().addShutdownHook(exitHook);
             }
-            backend.emu_start(begin, until, 0, 0);
+            threadDispatcher.beginRun();
+            try {
+                backend.emu_start(begin, until, 0, 0);
+            } finally {
+                threadDispatcher.endRun();
+            }
+            if (backend.isInterrupted()) {
+                return null;
+            }
             if (is64Bit()) {
                 return backend.reg_read(Arm64Const.UC_ARM64_REG_X0);
             } else {
@@ -404,6 +517,8 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
             return null;
         } catch (PopContextException e) {
             throw e;
+        } catch (GuestFaultException e) {
+            return getSyscallHandler().raiseFault(this, e) ? null : handleEmuException(e, pointer, start);
         } catch (RuntimeException e) {
             return handleEmuException(e, pointer, start);
         } finally {
@@ -416,7 +531,22 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
         }
     }
 
-    private int handleEmuException(RuntimeException e, Pointer pointer, long start) {
+    /**
+     * Ends the code that runs as an exception does that comes out of {@link #emulate(long, long)}.
+     *
+     * @return the result of the call
+     */
+    public final Number fail(RuntimeException e) {
+        return handleEmuException(e, getContext().getPCPointer(), System.currentTimeMillis());
+    }
+
+    private Number handleEmuException(RuntimeException e, Pointer pointer, long start) {
+        if (failure == null) {
+            failure = e;
+        }
+        if (debugger instanceof com.github.unidbg.arm.AbstractARMDebugger) {
+            ((com.github.unidbg.arm.AbstractARMDebugger) debugger).notifyEmulateFailed(e);
+        }
         boolean enterDebug = log.isDebugEnabled();
         if (enterDebug || !log.isWarnEnabled()) {
             e.printStackTrace(System.out);
@@ -430,7 +560,7 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
             log.warn("emulate {} exception sp={}, msg={}, offset={}ms{}", pointer, getStackPointer(), msg, System.currentTimeMillis() - start,
                     runningTask == null ? "" : (" @ " + runningTask));
         }
-        return -1;
+        return EndedCall.failed(e);
     }
 
     public abstract Pointer getStackPointer();
@@ -449,7 +579,9 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
                 debugger = null;
             }
 
+            threadDispatcher.getProcesses().close();
             closeInternal();
+            disassembleCache.clear();
 
             backend.destroy();
         } finally {

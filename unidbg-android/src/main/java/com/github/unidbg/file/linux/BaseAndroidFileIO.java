@@ -3,12 +3,61 @@ package com.github.unidbg.file.linux;
 import com.github.unidbg.Emulator;
 import com.github.unidbg.file.BaseFileIO;
 import com.github.unidbg.linux.struct.StatFS;
+import com.github.unidbg.pointer.UnidbgPointer;
+import com.github.unidbg.unix.UnixEmulator;
 import com.sun.jna.Pointer;
+
+import java.util.Objects;
 
 public abstract class BaseAndroidFileIO extends BaseFileIO implements AndroidFileIO {
 
     public BaseAndroidFileIO(int oflags) {
         super(oflags);
+    }
+
+    protected static final int TCGETS = 0x5401; // what isatty asks
+
+    @Override
+    public int fcntl(Emulator<?> emulator, int cmd, long arg) {
+        if (cmd == F_GETFL) {
+            return oflags & ~(IOConstants.O_CREAT | IOConstants.O_EXCL | IOConstants.O_TRUNC | IOConstants.O_CLOEXEC); // those are for open only
+        }
+        if (cmd == F_ADD_SEALS || cmd == F_GET_SEALS) {
+            return -UnixEmulator.EINVAL; // only for a file in memory
+        }
+        return super.fcntl(emulator, cmd, arg);
+    }
+
+    protected static final int FIONREAD = 0x541b;
+    private static final int FIONBIO = 0x5421;
+
+    @Override
+    public int ioctl(Emulator<?> emulator, long request, long argp) {
+        if (request == FIONBIO) {
+            boolean nonBlock = Objects.requireNonNull(UnidbgPointer.pointer(emulator, argp)).getInt(0) != 0;
+            setFlags(nonBlock ? oflags | IOConstants.O_NONBLOCK : oflags & ~IOConstants.O_NONBLOCK);
+            return 0;
+        }
+        if (request == FIONREAD) {
+            int available = available();
+            return available < 0 ? available : setAvailable(emulator, argp, available);
+        }
+        return super.ioctl(emulator, request, argp);
+    }
+
+    /**
+     * @param available for a regular file what follows its position, which is negative for a position after the end
+     */
+    protected static int setAvailable(Emulator<?> emulator, long argp, long available) {
+        Objects.requireNonNull(UnidbgPointer.pointer(emulator, argp)).setInt(0, (int) available);
+        return 0;
+    }
+
+    /**
+     * @return how many bytes there are to read, for FIONREAD, or a negative errno
+     */
+    protected int available() {
+        throw new UnsupportedOperationException("FIONREAD of " + getClass().getName());
     }
 
     @Override
@@ -22,25 +71,44 @@ public abstract class BaseAndroidFileIO extends BaseFileIO implements AndroidFil
     }
 
     @Override
+    public int ftruncate(long length) {
+        return -UnixEmulator.EINVAL;
+    }
+
+    @Override
     public AndroidFileIO accept(Pointer addr, Pointer addrlen) {
         throw new UnsupportedOperationException(getClass().getName());
     }
 
+    /**
+     * The file system the file is on: the one of /data, override it to tell another size.
+     */
     @Override
     public int statfs(StatFS statFS) {
-        throw new UnsupportedOperationException(getClass().getName());
+        statFS.setType(0xef53);
+        statFS.setBlockSize(0x1000);
+        statFS.f_blocks = 0x3235af;
+        statFS.f_bfree = 0x2b5763;
+        statFS.f_bavail = 0x2b5763;
+        statFS.f_files = 0xcccb0;
+        statFS.f_ffree = 0xcbd2e;
+        statFS.f_fsid = new int[] { 0xd3609fe8, 0x4970d6b };
+        statFS.setNameLen(0xff);
+        statFS.setFrSize(0x1000);
+        statFS.setFlags(0x426);
+        statFS.pack();
+        return 0;
     }
 
     @Override
     protected void setFlags(long arg) {
-        if ((IOConstants.O_APPEND & arg) != 0) {
-            oflags |= IOConstants.O_APPEND;
-        }
-        if ((IOConstants.O_RDWR & arg) != 0) {
-            oflags |= IOConstants.O_RDWR;
-        }
-        if ((IOConstants.O_NONBLOCK & arg) != 0) {
-            oflags |= IOConstants.O_NONBLOCK;
-        }
+        final int flags = IOConstants.O_APPEND | IOConstants.O_NONBLOCK; // how the file was opened stays
+        oflags = oflags & ~flags | (int) arg & flags;
     }
+
+    @Override
+    protected int getMmapError() {
+        return (oflags & IOConstants.O_ACCMODE) == IOConstants.O_WRONLY ? -UnixEmulator.EACCES : super.getMmapError();
+    }
+
 }

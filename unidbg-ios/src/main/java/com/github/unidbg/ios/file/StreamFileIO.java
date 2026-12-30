@@ -1,0 +1,128 @@
+package com.github.unidbg.ios.file;
+
+import com.github.unidbg.Emulator;
+import com.github.unidbg.file.BaseInode;
+import com.github.unidbg.file.ios.IOConstants;
+import com.github.unidbg.file.ios.NamelessFileIO;
+import com.github.unidbg.file.ios.PathLimits;
+import com.github.unidbg.file.ios.StatStructure;
+import com.github.unidbg.ios.kevent.KEventSource;
+import com.github.unidbg.pointer.UnidbgPointer;
+import com.github.unidbg.unix.file.LimitedFileIO;
+
+import java.util.Objects;
+
+/**
+ * What data goes through without staying there: a socket, or one end of a pipe. Only a pipe that mkfifo made has a name in
+ * the file system.
+ */
+abstract class StreamFileIO extends NamelessFileIO implements LimitedFileIO, KEventSource {
+
+    private static final int FIONREAD = 0x4004667f;
+    private static final int FIONBIO = 0x8004667e;
+
+    private final long inode = BaseInode.nextAnonymous();
+
+    StreamFileIO(int oflags) {
+        super(oflags);
+    }
+
+    /**
+     * @return whether nothing comes any more, apart from what is there already
+     */
+    protected abstract boolean isInputEnded();
+
+    /**
+     * @return whether a read has something to give at once, other than the end
+     */
+    protected abstract boolean hasInput();
+
+    /**
+     * @return whether nothing can be written any more
+     */
+    protected abstract boolean isOutputEnded();
+
+    /**
+     * @return whether poll tells that there is space
+     */
+    protected abstract boolean hasSpace();
+
+    /**
+     * @return how much there is to read, or the negative errno of FIONREAD
+     */
+    protected abstract int available();
+
+    /**
+     * @return type and permissions
+     */
+    protected abstract int getMode();
+
+    protected abstract int getBlockSize();
+
+    @Override
+    public int getPollEvents() {
+        int input = isInputEnded() ? POLLIN | INPUT_ENDED : hasInput() ? POLLIN : 0;
+        int output = isOutputEnded() ? POLLOUT | OUTPUT_ENDED : hasSpace() ? POLLOUT : 0;
+        return input | output;
+    }
+
+    /**
+     * For a read, whose call has waited until there is something.
+     */
+    protected final void checkInput() {
+        if (!canRead()) {
+            throw new IllegalStateException("Nothing to read yet: " + this);
+        }
+    }
+
+    @Override
+    public int write(byte[] data) {
+        return write(data, false);
+    }
+
+    @Override
+    public boolean canWrite() {
+        return true; // which it finds out when it tries
+    }
+
+    @Override
+    public boolean raisesSignal(int count) {
+        return true;
+    }
+
+    @Override
+    public int ioctl(Emulator<?> emulator, long request, long argp) {
+        switch ((int) request) {
+            case FIONBIO:
+                boolean nonBlock = Objects.requireNonNull(UnidbgPointer.pointer(emulator, argp)).getInt(0) != 0;
+                setFlags(nonBlock ? oflags | IOConstants.O_NONBLOCK : oflags & ~IOConstants.O_NONBLOCK);
+                return 0;
+            case FIONREAD:
+                Objects.requireNonNull(UnidbgPointer.pointer(emulator, argp)).setInt(0, available());
+                return 0;
+        }
+        return super.ioctl(emulator, request, argp);
+    }
+
+    @Override
+    public PathLimits getPathLimits() {
+        return PathLimits.STREAM;
+    }
+
+    @Override
+    public int fstat(Emulator<?> emulator, StatStructure stat) {
+        stat.st_dev = 0;
+        stat.st_mode = (short) getMode();
+        stat.st_nlink = 0;
+        stat.st_ino = inode;
+        stat.st_uid = 0;
+        stat.st_gid = 0;
+        stat.setSize(available());
+        stat.setBlockCount(0);
+        stat.st_blksize = getBlockSize();
+        stat.setLastModification(System.currentTimeMillis());
+        stat.pack();
+        return 0;
+    }
+
+}

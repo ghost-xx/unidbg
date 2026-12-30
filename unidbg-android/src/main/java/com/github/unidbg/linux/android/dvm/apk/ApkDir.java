@@ -3,23 +3,19 @@ package com.github.unidbg.linux.android.dvm.apk;
 import net.dongliu.apk.parser.bean.ApkMeta;
 import net.dongliu.apk.parser.bean.ApkSigner;
 import net.dongliu.apk.parser.bean.CertificateMeta;
-import net.dongliu.apk.parser.parser.ApkMetaTranslator;
-import net.dongliu.apk.parser.parser.BinaryXmlParser;
-import net.dongliu.apk.parser.parser.CertificateParser;
-import net.dongliu.apk.parser.parser.CompositeXmlStreamer;
-import net.dongliu.apk.parser.parser.XmlStreamer;
-import net.dongliu.apk.parser.parser.XmlTranslator;
+import net.dongliu.apk.parser.parser.*;
 import net.dongliu.apk.parser.struct.AndroidConstants;
 import net.dongliu.apk.parser.struct.resource.ResourceTable;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.FilenameUtils;
 
 import java.io.File;
-import java.io.FileFilter;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.security.cert.CertificateException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
@@ -34,13 +30,19 @@ class ApkDir implements Apk {
     @Override
     public long getVersionCode() {
         parseManifest();
-        return apkMeta == null ? 0L : apkMeta.getVersionCode();
+        return apkMeta == null || apkMeta.getVersionCode() == null ? 0L : apkMeta.getVersionCode();
     }
 
     @Override
     public String getVersionName() {
         parseManifest();
         return apkMeta == null ? null : apkMeta.getVersionName();
+    }
+
+    @Override
+    public int getTargetSdkVersion() {
+        parseManifest();
+        return ApkFile.getTargetSdkVersion(apkMeta);
     }
 
     @Override
@@ -66,6 +68,16 @@ class ApkDir implements Apk {
         } else {
             return null;
         }
+    }
+
+    @Override
+    public List<String> list(String directory) {
+        String[] names = new File(dir, directory).list();
+        if (names == null) {
+            return Collections.emptyList();
+        }
+        Arrays.sort(names);
+        return Arrays.asList(names);
     }
 
     private CertificateMeta[] signatures;
@@ -107,12 +119,9 @@ class ApkDir implements Apk {
     }
 
     private void scanCertificateFile(List<CertificateFile> list, File dir) throws IOException {
-        File[] files = dir.listFiles(new FileFilter() {
-            @Override
-            public boolean accept(File pathname) {
-                String ext;
-                return pathname.isDirectory() || (ext = FilenameUtils.getExtension(pathname.getName())).equalsIgnoreCase("RSA") || ext.equalsIgnoreCase("DSA");
-            }
+        File[] files = dir.listFiles(pathname -> {
+            String ext;
+            return pathname.isDirectory() || (ext = FilenameUtils.getExtension(pathname.getName())).equalsIgnoreCase("RSA") || ext.equalsIgnoreCase("DSA");
         });
         if (files != null) {
             for (File file : files) {
@@ -146,8 +155,14 @@ class ApkDir implements Apk {
     }
 
     @Override
-    public File getParentFile() {
-        return dir.getParentFile();
+    public String getSplitName() {
+        PackageId id = PackageId.read(this);
+        return id == null ? null : id.splitName;
+    }
+
+    @Override
+    public File getFile() {
+        return dir;
     }
 
     private boolean manifestParsed;
@@ -180,6 +195,11 @@ class ApkDir implements Apk {
         binaryXmlParser.setLocale(preferredLocale);
         binaryXmlParser.setXmlStreamer(xmlStreamer);
         binaryXmlParser.parse();
+    }
+
+    @Override
+    public String toString() {
+        return dir.getPath();
     }
 
 }

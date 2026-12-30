@@ -4,15 +4,15 @@
     <groupId>com.github.zhkl0228</groupId>
     <artifactId>unidbg</artifactId>
     <packaging>pom</packaging>
-    <version>0.9.10-SNAPSHOT</version>
+    <version>1.0.0-SNAPSHOT</version>
     <modules>
         <module>unidbg-api</module>
         <module>unidbg-android</module>
+        <module>unidbg-art</module>
         <module>unidbg-ios</module>
         <module>backend/dynarmic</module>
         <module>backend/hypervisor</module>
         <module>backend/kvm</module>
-        <module>backend/unicorn2</module>
     </modules>
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -54,6 +54,11 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>2.12.4</version>
+                <configuration>
+                    <systemPropertyVariables>
+                        <unidbg.home>${project.build.directory}/unidbg</unidbg.home>
+                    </systemPropertyVariables>
+                </configuration>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -63,7 +68,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
-                <version>3.3</version>
+                <version>3.8.1</version>
                 <configuration>
                     <source>8</source>
                     <target>8</target>
@@ -143,4 +148,17 @@
             <scope>test</scope>
         </dependency>
     </dependencies>
+    <profiles>
+        <profile>
+            <!-- javac 9+ links -source 8 code against its own class library, where ByteBuffer.position(int) and the
+                 like return ByteBuffer: NoSuchMethodError on Java 8. Its release 8 links against Java 8's. -->
+            <id>release-8</id>
+            <activation>
+                <jdk>[9,)</jdk>
+            </activation>
+            <properties>
+                <maven.compiler.release>8</maven.compiler.release>
+            </properties>
+        </profile>
+    </profiles>
 </project>

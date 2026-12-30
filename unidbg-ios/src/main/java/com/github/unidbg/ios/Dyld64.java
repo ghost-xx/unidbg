@@ -2,7 +2,6 @@ package com.github.unidbg.ios;
 
 import com.github.unidbg.Emulator;
 import com.github.unidbg.Module;
-import com.github.unidbg.Svc;
 import com.github.unidbg.Symbol;
 import com.github.unidbg.arm.Arm64Hook;
 import com.github.unidbg.arm.Arm64Svc;
@@ -10,13 +9,9 @@ import com.github.unidbg.arm.HookStatus;
 import com.github.unidbg.arm.context.EditableArm64RegisterContext;
 import com.github.unidbg.arm.context.RegisterContext;
 import com.github.unidbg.ios.struct.DyldUnwindSections;
-import com.github.unidbg.ios.struct.SystemVersion;
 import com.github.unidbg.memory.Memory;
-import com.github.unidbg.memory.MemoryBlock;
 import com.github.unidbg.memory.SvcMemory;
 import com.github.unidbg.pointer.UnidbgPointer;
-import com.github.unidbg.pointer.UnidbgStructure;
-import com.github.unidbg.spi.InitFunction;
 import com.github.unidbg.unix.struct.DlInfo64;
 import com.sun.jna.Pointer;
 import keystone.Keystone;
@@ -29,13 +24,20 @@ import unicorn.Arm64Const;
 
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.function.Supplier;
 
 public class Dyld64 extends Dyld {
 
     private static final Logger log = LoggerFactory.getLogger(Dyld64.class);
 
+    static final int PLATFORM_MACOS = 1;
+    static final int PLATFORM_IOS = 2;
+
+    private final MachOLoader loader;
+
     Dyld64(final MachOLoader loader, final SvcMemory svcMemory) {
         super(svcMemory);
+        this.loader = loader;
 
         __dyld_register_thread_helpers = svcMemory.registerSvc(new Arm64Svc("dyld_register_thread_helpers") {
             @Override
@@ -189,16 +191,13 @@ public class Dyld64 extends Dyld {
                         for (Module md : modules) {
                             Logger log = LoggerFactory.getLogger("com.github.unidbg.ios." + md.name);
                             MachOModule mm = (MachOModule) md;
-                            if (mm.executable) {
-                                continue;
-                            }
                             mm.addImageCallSet.add(callback);
 
-                            // (headerType *mh, unsigned long	vmaddr_slide)
-                            pointer = pointer.share(-8);
-                            pointer.setLong(0, mm.machHeader);
+                            // (headerType *mh, unsigned long	vmaddr_slide), the first one is taken from the stack first
                             pointer = pointer.share(-8);
                             pointer.setLong(0, mm.slide);
+                            pointer = pointer.share(-8);
+                            pointer.setLong(0, mm.machHeader);
 
                             String msg = "[" + md.name + "]PushAddImageFunction: 0x" + Long.toHexString(mm.machHeader);
                             if (log.isDebugEnabled()) {
@@ -217,83 +216,12 @@ public class Dyld64 extends Dyld {
                 }
             }
         });
-        __dyld_dyld_register_image_state_change_handler = svcMemory.registerSvc(new Arm64Svc("dyld_dyld_register_image_state_change_handler") {
-            @Override
-            public UnidbgPointer onRegister(SvcMemory svcMemory, int svcNumber) {
-                try (Keystone keystone = new Keystone(KeystoneArchitecture.Arm64, KeystoneMode.LittleEndian)) {
-                    KeystoneEncoded encoded = keystone.assemble(Arrays.asList(
-                            "sub sp, sp, #0x10",
-                            "stp x29, x30, [sp]",
-                            "svc #0x" + Integer.toHexString(svcNumber),
-
-                            "ldr x13, [sp]",
-                            "add sp, sp, #0x8", // manipulated stack in dyld_image_state_change_handler
-                            "cmp x13, #0",
-                            "b.eq #0x40",
-                            "adr lr, #-0xf", // jump to ldr x13, [sp]
-                            "bic lr, lr, #0x1",
-
-                            "ldr x0, [sp]",
-                            "add sp, sp, #0x8",
-                            "ldr x1, [sp]",
-                            "add sp, sp, #0x8",
-                            "ldr x2, [sp]",
-                            "add sp, sp, #0x8",
-                            "br x13", // call (*dyld_image_state_change_handler)(enum dyld_image_states state, uint32_t infoCount, const struct dyld_image_info info[])
-
-                            "ldr x0, [sp]", // with return address
-                            "add sp, sp, #0x8",
-
-                            "ldp x29, x30, [sp]",
-                            "add sp, sp, #0x10",
-                            "ret"));
-                    byte[] code = encoded.getMachineCode();
-                    UnidbgPointer pointer = svcMemory.allocate(code.length, "dyld_image_state_change_handler");
-                    pointer.write(0, code, 0, code.length);
-                    return pointer;
-                }
-            }
+        __dyld_dyld_register_image_state_change_handler = svcMemory.registerSvc(new CallingSvc("dyld_register_image_state_change_handler") {
             @Override
             public long handle(Emulator<?> emulator) {
-                EditableArm64RegisterContext context = emulator.getContext();
-                int state = context.getIntArg(0);
-                int batch = context.getIntArg(1);
-                UnidbgPointer handler = context.getPointerArg(2);
-                UnidbgStructure[] imageInfos;
-                if (batch == 1) {
-                    imageInfos = registerImageStateBatchChangeHandler(loader, state, handler, emulator);
-                } else {
-                    imageInfos = registerImageStateSingleChangeHandler(loader, state, handler, emulator);
-                }
-
-                Pointer pointer = context.getStackPointer();
-                try {
-                    pointer = pointer.share(-8); // return value
-                    pointer.setLong(0, 0);
-
-                    pointer = pointer.share(-8); // NULL-terminated
-                    pointer.setLong(0, 0);
-
-                    if (handler != null && imageInfos != null) {
-                        // (*dyld_image_state_change_handler)(enum dyld_image_states state, uint32_t infoCount, const struct dyld_image_info info[])
-                        pointer = pointer.share(-8);
-                        pointer.setPointer(0, imageInfos.length == 0 ? null : imageInfos[0].getPointer());
-                        pointer = pointer.share(-8);
-                        pointer.setLong(0, imageInfos.length);
-                        pointer = pointer.share(-8);
-                        pointer.setLong(0, state);
-
-                        if (log.isDebugEnabled()) {
-                            log.debug("PushImageHandlerFunction: {}, imageSize={}, batch={}", handler, imageInfos.length, batch);
-                        }
-                        pointer = pointer.share(-8); // handler
-                        pointer.setPointer(0, handler);
-                    }
-
-                    return 0;
-                } finally {
-                    context.setStackPointer(pointer);
-                }
+                RegisterContext context = emulator.getContext();
+                pushCalls(emulator, loader.imageStates.register(context.getIntArg(0), context.getIntArg(1) != 0, context.getPointerArg(2), loader.modules.values()), 0);
+                return 0;
             }
         });
         __dyld_image_path_containing_address = svcMemory.registerSvc(new Arm64Svc("dyld_image_path_containing_address") {
@@ -364,35 +292,15 @@ public class Dyld64 extends Dyld {
             }
         });
 
-        __dyld_dlopen = svcMemory.registerSvc(new Arm64Svc("dyld_dlopen") {
+        callNext = svcMemory.registerSvc(new Arm64Svc("dyld_call_next") {
             @Override
-            public UnidbgPointer onRegister(SvcMemory svcMemory, int svcNumber) {
-                try (Keystone keystone = new Keystone(KeystoneArchitecture.Arm64, KeystoneMode.LittleEndian)) {
-                    KeystoneEncoded encoded = keystone.assemble(Arrays.asList(
-                            "sub sp, sp, #0x10",
-                            "stp x29, x30, [sp]",
-                            "svc #0x" + Integer.toHexString(svcNumber),
-
-                            "ldr x13, [sp]",
-                            "add sp, sp, #0x8", // manipulated stack in dlopen
-                            "cmp x13, #0",
-                            "b.eq #0x28",
-                            "adr lr, #-0xf", // jump to ldr x13, [sp]
-                            "bic lr, lr, #0x1",
-                            "br x13", // call init array
-
-                            "ldr x0, [sp]", // with return address
-                            "add sp, sp, #0x8",
-
-                            "ldp x29, x30, [sp]",
-                            "add sp, sp, #0x10",
-                            "ret"));
-                    byte[] code = encoded.getMachineCode();
-                    UnidbgPointer pointer = svcMemory.allocate(code.length, "__dyld_dlopen");
-                    pointer.write(0, code, 0, code.length);
-                    return pointer;
-                }
+            public long handle(Emulator<?> emulator) {
+                callNext(emulator);
+                return 0;
             }
+        });
+
+        __dyld_dlopen = svcMemory.registerSvc(new CallingSvc("dyld_dlopen") {
             @Override
             public long handle(Emulator<?> emulator) {
                 RegisterContext context = emulator.getContext();
@@ -402,7 +310,8 @@ public class Dyld64 extends Dyld {
                 if (log.isDebugEnabled()) {
                     log.debug("__dyld_dlopen path={}, mode=0x{}", str, Integer.toHexString(mode));
                 }
-                return dlopen(emulator, str, mode);
+                dlopen(emulator, str, mode);
+                return 0;
             }
         });
 
@@ -425,7 +334,7 @@ public class Dyld64 extends Dyld {
                 if (log.isDebugEnabled()) {
                     log.debug("sandbox_check pid={}, operation={}, type={}", pid, operation == null ? null : operation.getString(0), type);
                 }
-                return 1;
+                return ((DarwinSyscallHandler) emulator.getSyscallHandler()).isSandboxed() ? 1 : 0;
             }
         }).peer;
 
@@ -434,9 +343,16 @@ public class Dyld64 extends Dyld {
             public long handle(Emulator<?> emulator) {
                 RegisterContext ctx = emulator.getContext();
                 int count = ctx.getIntArg(0);
-                Pointer versions = ctx.getPointerArg(1);
-                if (log.isDebugEnabled()) {
-                    log.debug("_availability_version_check count={}, versions={}", count, versions);
+                Pointer versions = ctx.getPointerArg(1); // struct dyld_build_version_t { platform, version }
+                for (int i = 0; i < count; i++) {
+                    int platform = versions.getInt(i * 8L);
+                    boolean mac = platform == PLATFORM_MACOS && !loader.isHostSystem();
+                    if (platform == loader.getPlatform() || mac) { // the first one decides
+                        SystemVersion systemVersion = new SystemVersion(loader.getSystemVersion());
+                        SystemVersion version = new SystemVersion(versions.getInt(i * 8L + 4));
+                        log.debug("_availability_version_check platform={}, version={}, systemVersion={}", platform, version, systemVersion);
+                        return systemVersion.packed() >= (mac ? version.ofMacToIos() : version).packed() ? 1 : 0;
+                    }
                 }
                 return 1;
             }
@@ -453,20 +369,8 @@ public class Dyld64 extends Dyld {
                 }
 
                 String symbolName = symbol.getString(0);
-                if ((int) handle == Dyld.RTLD_MAIN_ONLY && "_os_trace_redirect_func".equals(symbolName)) {
-                    return _os_trace_redirect_func;
-                }
-                if ("sandbox_check".equals(symbolName)) {
-                    return sandbox_check;
-                }
-                if ("_availability_version_check".equals(symbolName)) {
-                    return __availability_version_check;
-                }
-                if ("objc_addLoadImageFunc".equals(symbolName)) {
-                    return __dyld_register_func_for_add_image.peer;
-                }
-
-                return dlsym(emulator, handle, "_" + symbolName);
+                long function = findOwnFunction(handle, symbolName);
+                return function == 0 ? dlsym(emulator, handle, "_" + symbolName) : function;
             }
         });
         __dyld_dladdr = svcMemory.registerSvc(new Arm64Svc("dyld_dladdr") {
@@ -510,7 +414,7 @@ public class Dyld64 extends Dyld {
         __dyld_dlerror = svcMemory.registerSvc(new Arm64Svc("dyld_dlerror") {
             @Override
             public long handle(Emulator<?> emulator) {
-                return 0;
+                return takeError();
             }
         });
         __dyld_dlopen_preflight = svcMemory.registerSvc(new Arm64Svc("dyld_dlopen_preflight") {
@@ -576,197 +480,294 @@ public class Dyld64 extends Dyld {
     private final long sandbox_check;
     private final long __availability_version_check;
 
+    /**
+     * @return what dlsym gives in place of a function of the libraries, or for one that they do not have. Else 0
+     */
+    long findOwnFunction(long handle, String symbolName) {
+        switch (symbolName) {
+            case "_os_trace_redirect_func":
+                return (int) handle == Dyld.RTLD_MAIN_ONLY ? _os_trace_redirect_func : 0;
+            case "sandbox_check":
+                return sandbox_check;
+            case "_availability_version_check":
+                return __availability_version_check;
+            case "objc_addLoadImageFunc":
+                return __dyld_register_func_for_add_image.peer;
+            default:
+                return 0;
+        }
+    }
+
     @Override
     final int _dyld_func_lookup(Emulator<?> emulator, String name, Pointer address) {
         log.debug("_dyld_func_lookup name={}", name);
+        Pointer function = findFunction(name);
+        if (function == null) {
+            log.info("_dyld_func_lookup name={}, address={}", name, address);
+        }
+        address.setPointer(0, function);
+        return function == null ? 0 : 1;
+    }
+
+    /**
+     * @param name with __dyld_ in front
+     * @return null when this has none with the name
+     */
+    Pointer findFunction(String name) {
         switch (name) {
             case "__dyld_fast_stub_entry": // fastBindLazySymbol
-                address.setPointer(0, __dyld_fast_stub_entry);
-                return 1;
+                return __dyld_fast_stub_entry;
             case "__dyld__NSGetExecutablePath":
-                address.setPointer(0, __dyld__NSGetExecutablePath);
-                return 1;
+                return __dyld__NSGetExecutablePath;
             case "__dyld_get_image_name":
-                address.setPointer(0, __dyld_get_image_name);
-                return 1;
+                return __dyld_get_image_name;
             case "__dyld_get_image_header":
-                address.setPointer(0, __dyld_get_image_header);
-                return 1;
+                return __dyld_get_image_header;
             case "__dyld_get_image_slide":
-                address.setPointer(0, __dyld_get_image_slide);
-                return 1;
+                return __dyld_get_image_slide;
             case "__dyld_get_image_vmaddr_slide":
-                address.setPointer(0, __dyld_get_image_vmaddr_slide);
-                return 1;
+                return __dyld_get_image_vmaddr_slide;
             case "__dyld_image_count":
-                address.setPointer(0, __dyld_image_count);
-                return 1;
+                return __dyld_image_count;
             case "__dyld_dlopen_preflight":
-                address.setPointer(0, __dyld_dlopen_preflight);
-                return 1;
+                return __dyld_dlopen_preflight;
             case "__dyld_dlopen":
-                address.setPointer(0, __dyld_dlopen);
-                return 1;
+                return __dyld_dlopen;
             case "__dyld_dladdr":
-                address.setPointer(0, __dyld_dladdr);
-                return 1;
+                return __dyld_dladdr;
             case "__dyld_dlclose":
-                address.setPointer(0, __dyld_dlclose);
-                return 1;
+                return __dyld_dlclose;
             case "__dyld_dlerror":
-                address.setPointer(0, __dyld_dlerror);
-                return 1;
+                return __dyld_dlerror;
             case "__dyld_dlsym":
-                address.setPointer(0, __dyld_dlsym);
-                return 1;
+                return __dyld_dlsym;
             case "__dyld_register_thread_helpers":
-                address.setPointer(0, __dyld_register_thread_helpers);
-                return 1;
+                return __dyld_register_thread_helpers;
             case "__dyld_image_path_containing_address":
-                address.setPointer(0, __dyld_image_path_containing_address);
-                return 1;
+                return __dyld_image_path_containing_address;
             case "__dyld_register_func_for_remove_image":
-                address.setPointer(0, __dyld_register_func_for_remove_image);
-                return 1;
+                return __dyld_register_func_for_remove_image;
             case "__dyld_find_unwind_sections":
-                address.setPointer(0, __dyld_find_unwind_sections);
-                return 1;
+                return __dyld_find_unwind_sections;
             case "__dyld_register_func_for_add_image":
-                address.setPointer(0, __dyld_register_func_for_add_image);
-                return 1;
+                return __dyld_register_func_for_add_image;
             case "__dyld_dyld_register_image_state_change_handler":
-                address.setPointer(0, __dyld_dyld_register_image_state_change_handler);
-                return 1;
+                return __dyld_dyld_register_image_state_change_handler;
             case "__dyld_fork_child":
-                address.setPointer(0, __dyld_fork_child);
-                return 1;
+                return __dyld_fork_child;
             case "__dyld_shared_cache_some_image_overridden":
-                address.setPointer(0, __dyld_shared_cache_some_image_overridden);
-                return 1;
+                return __dyld_shared_cache_some_image_overridden;
             default:
-                log.info("_dyld_func_lookup name={}, address={}", name, address);
-                break;
+                return null;
         }
-        address.setPointer(0, null);
-        return 0;
     }
 
-    private long dlopen(Emulator<?> emulator, String path, int mode) {
+    final void dlopen(Emulator<?> emulator, String path, int mode) {
         Memory memory = emulator.getMemory();
-        EditableArm64RegisterContext context = emulator.getContext();
-        Pointer pointer = context.getStackPointer();
-        try {
-            Collection<Module> loaded = memory.getLoadedModules();
-            Module module = path == null ? null : memory.dlopen(path, false);
-            if (module == null) {
-                int ret;
-                if (path == null) {
-                    if ((mode & RTLD_FIRST) != 0) {
-                        ret = RTLD_MAIN_ONLY;
-                    } else {
-                        ret = RTLD_DEFAULT;
-                    }
-                } else {
-                    ret = 0;
+        Collection<Module> loaded = memory.getLoadedModules();
+        boolean notLoaded = path != null && (mode & RTLD_NOLOAD) != 0 && loader.findLoaded(path) == null;
+        Module module = path == null || notLoaded ? null : memory.dlopen(path, false);
+        List<long[]> calls;
+        long ret;
+        if (module != null) {
+            List<MachOModule> added = new ArrayList<>();
+            for (Module m : memory.getLoadedModules()) {
+                if (!loaded.contains(m)) {
+                    added.add((MachOModule) m);
                 }
-
-                pointer = pointer.share(-8); // return value
-                pointer.setLong(0, ret);
-
-                pointer = pointer.share(-8); // NULL-terminated
-                pointer.setLong(0, 0);
-
-                if (ret == 0) {
-                    this.error.setString(0, "Resolve library " + path + " failed");
-                    if ("/usr/sbin/aslmanager".equals(path) ||
-                            "/System/Library/PrivateFrameworks/Librarian.framework/Librarian".equals(path) ||
-                            "/System/Library/PrivateFrameworks/CloudDocs.framework/CloudDocs".equals(path)) {
-                        return 0;
-                    }
-                    log.info("dlopen failed: {}", path);
-                    if (log.isDebugEnabled()) {
-                        emulator.attach().debug("dlopen failed: " + path);
-                    }
-                }
-                return 0;
-            } else {
-                pointer = pointer.share(-8); // return value
-                pointer.setLong(0, module.base);
-
-                pointer = pointer.share(-8); // NULL-terminated
-                pointer.setLong(0, 0);
-
-                Set<Module> newLoaded = new HashSet<>(memory.getLoadedModules());
-                newLoaded.removeAll(loaded);
-                if (log.isDebugEnabled()) {
-                    log.debug("newLoaded={}, contains={}", newLoaded, loaded.contains(module));
-                }
-                for (Module m : newLoaded) {
-                    MachOModule mm = (MachOModule) m;
-                    if (mm.hasUnresolvedSymbol()) {
-                        continue;
-                    }
-                    for (InitFunction initFunction : mm.routines) {
-                        if (log.isDebugEnabled()) {
-                            log.debug("[{}]PushRoutineFunction: 0x{}", mm.name, Long.toHexString(initFunction.getAddress()));
-                        }
-                        pointer = pointer.share(-8); // routine
-                        pointer.setLong(0, initFunction.getAddress());
-                    }
-                    mm.routines.clear();
-                    for (InitFunction initFunction : mm.initFunctionList) {
-                        if (log.isDebugEnabled()) {
-                            log.debug("[{}]PushModInitFunction: 0x{}", mm.name, Long.toHexString(initFunction.getAddress()));
-                        }
-                        pointer = pointer.share(-8); // init array
-                        pointer.setLong(0, initFunction.getAddress());
-                    }
-                    mm.initFunctionList.clear();
-                }
-
-                return ((MachOModule) module).machHeader;
             }
-        } finally {
+            if (log.isDebugEnabled()) {
+                log.debug("dlopen path={}, added={}", path, added);
+            }
+            calls = getCallsForAdded(emulator, added);
+            added.stream().filter(module::equals).forEach(MachOModule::checkInitialized); // another one may be about to be initialized
+            ret = ((MachOModule) module).machHeader;
+        } else {
+            calls = Collections.emptyList();
+            if (path == null) {
+                ret = (mode & RTLD_FIRST) != 0 ? RTLD_MAIN_ONLY : RTLD_DEFAULT;
+            } else if (notLoaded) {
+                ret = 0;
+                setError("Library " + path + " is not loaded");
+            } else {
+                ret = 0;
+                dlopenFailed(emulator, path);
+            }
+        }
+
+        CallingSvc.pushCalls(emulator, calls, ret);
+    }
+
+    /**
+     * A function of dyld that calls functions of the guest before it returns: those that it leaves on the stack.
+     */
+    abstract static class CallingSvc extends Arm64Svc {
+        CallingSvc(String name) {
+            super(name);
+        }
+
+        @Override
+        public UnidbgPointer onRegister(SvcMemory svcMemory, int svcNumber) {
+            try (Keystone keystone = new Keystone(KeystoneArchitecture.Arm64, KeystoneMode.LittleEndian)) {
+                KeystoneEncoded encoded = keystone.assemble(Arrays.asList(
+                        "sub sp, sp, #0x10",
+                        "stp x29, x30, [sp]",
+                        "svc #0x" + Integer.toHexString(svcNumber),
+
+                        // the calls that pushCalls left on the stack: the function and x0 to x4
+                        "ldp x13, x0, [sp]",
+                        "ldp x1, x2, [sp, #0x10]",
+                        "ldp x3, x4, [sp, #0x20]",
+                        "add sp, sp, #0x30",
+                        "cbz x13, #0x28", // the last one, whose x0 is what this returns
+                        "blr x13",
+                        "b #0xc", // the next call
+
+                        "ldp x29, x30, [sp]",
+                        "add sp, sp, #0x10",
+                        "ret"));
+                byte[] code = encoded.getMachineCode();
+                UnidbgPointer pointer = svcMemory.allocate(code.length, "__" + getName());
+                pointer.write(0, code, 0, code.length);
+                return pointer;
+            }
+        }
+
+        /**
+         * @param ret what the function returns after the calls
+         */
+        static void pushCalls(Emulator<?> emulator, List<long[]> calls, long ret) {
+            EditableArm64RegisterContext context = emulator.getContext();
+            Pointer pointer = pushCall(context.getStackPointer(), 0, ret);
+            for (int i = calls.size() - 1; i >= 0; i--) {
+                pointer = pushCall(pointer, calls.get(i));
+            }
             context.setStackPointer(pointer);
         }
+
+        /**
+         * @return a word that is 0 at first and is there for the calls of pushCalls: what lies on the stack for the return has room
+         */
+        static UnidbgPointer getFreeWord(Emulator<?> emulator) {
+            return emulator.getContext().getStackPointer().share(-0x20, 8);
+        }
     }
 
-    private long _abort;
+    /**
+     * Where libobjc tells dyld its functions. The first of them gets all the images that are there already.
+     */
+    abstract static class ObjcRegisterSvc extends CallingSvc {
+
+        ObjcRegisterSvc(String name) {
+            super(name);
+        }
+
+        abstract ObjcCallbacks createCallbacks(RegisterContext context);
+
+        @Override
+        public long handle(Emulator<?> emulator) {
+            MachOLoader loader = (MachOLoader) emulator.getMemory();
+            loader.objcCallbacks = createCallbacks(emulator.getContext());
+            pushCalls(emulator, loader.getMappedCalls(loader.modules.values()), 0);
+            return 0;
+        }
+    }
+
+    private void dlopenFailed(Emulator<?> emulator, String path) {
+        setError("Resolve library " + path + " failed");
+        if ("/usr/sbin/aslmanager".equals(path) ||
+                "/System/Library/PrivateFrameworks/Librarian.framework/Librarian".equals(path) ||
+                "/System/Library/PrivateFrameworks/CloudDocs.framework/CloudDocs".equals(path) ||
+                "/System/Library/PrivateFrameworks/Symptoms.framework/Frameworks/SymptomReporter.framework/SymptomReporter".equals(path)) {
+            return;
+        }
+        log.info("dlopen failed: {}", path);
+        if (log.isDebugEnabled()) {
+            emulator.attach().debug("dlopen failed: " + path);
+        }
+    }
+
+    /**
+     * What has to be called for modules that dlopen added, in the order of a device: who asked for new images is told, then the
+     * Objective-C runtime, and then each module is initialized, its +load methods first.
+     *
+     * @param added a module comes after those it needs
+     */
+    private List<long[]> getCallsForAdded(Emulator<?> emulator, List<MachOModule> added) {
+        List<long[]> calls = new ArrayList<>(loader.getNotifications(added));
+        for (int i = added.size() - 1; i >= 0; i--) {
+            MachOModule mm = added.get(i);
+            for (UnidbgPointer callback : loader.addImageCallbacks) {
+                if (mm.addImageCallSet.add(callback)) {
+                    calls.add(new long[]{callback.peer, mm.machHeader, mm.slide});
+                }
+            }
+            for (UnidbgPointer callback : loader.loadImageCallbacks) {
+                if (mm.addImageCallSet.add(callback)) {
+                    calls.add(mm.createLoadCall(callback));
+                }
+            }
+        }
+        calls.addAll(loader.getBulkCalls(added));
+        calls.addAll(loader.getMappedCalls(added));
+        calls.addAll(loader.imageStates.getBoundCalls(added));
+        for (MachOModule mm : added) {
+            if (mm.symbolNotBound.isEmpty()) {
+                mm.initialize(module -> {
+                    addLoadCalls(module, calls);
+                    calls.add(createNextCall(module.takeInitCalls(emulator)));
+                });
+            }
+            addLoadCalls(mm, calls);
+        }
+        return calls;
+    }
+
+    private final Map<Integer, Supplier<long[]>> nextCalls = new HashMap<>();
+    private int lastNextCalls;
+    private final UnidbgPointer callNext;
+
+    /**
+     * @param calls gives one after the other, when the one before has returned, and null after the last one
+     * @return the call of a function that has the next one of them called right after it, and then this again
+     */
+    final long[] createNextCall(Supplier<long[]> calls) {
+        nextCalls.put(++lastNextCalls, calls);
+        return new long[]{callNext.peer, lastNextCalls};
+    }
+
+    private void callNext(Emulator<?> emulator) {
+        EditableArm64RegisterContext context = emulator.getContext();
+        int id = context.getIntArg(0);
+        long[] call = nextCalls.get(id).get();
+        if (call == null) {
+            nextCalls.remove(id);
+        } else {
+            Pointer pointer = pushCall(context.getStackPointer(), callNext.peer, id);
+            context.setStackPointer(pushCall(pointer, call));
+        }
+    }
+
+    private void addLoadCalls(MachOModule module, List<long[]> calls) {
+        calls.addAll(loader.getInitCalls(module));
+        calls.addAll(loader.imageStates.getInitializedCalls(module));
+    }
+
+    /**
+     * @param call the function and up to five arguments
+     */
+    private static Pointer pushCall(Pointer stack, long... call) {
+        Pointer pointer = stack.share(-0x30);
+        for (int i = 0; i < 6; i++) {
+            pointer.setLong(i * 8L, i < call.length ? call[i] : 0);
+        }
+        return pointer;
+    }
+
     private long _asl_open;
 
-    private long _dyld_program_sdk_at_least;
-    private long __os_feature_enabled_simple_impl;
     private long __dyld_objc_notify_register;
-    private long __dyld_get_shared_cache_range;
-    private long __dyld_get_objc_selector;
     private long __dyld_get_prog_image_header;
-    private long __dyld_for_each_objc_class;
-    private long __dyld_for_each_objc_protocol;
-    private long _os_unfair_recursive_lock_lock_with_options;
-    private long _os_unfair_recursive_lock_tryunlock4objc;
-    private long _os_unfair_recursive_lock_unlock;
-    private long _os_unfair_lock_lock_with_options;
-    private long _os_unfair_lock_unlock;
-    private long _clock_gettime_nsec_np;
-    private long _os_variant_allows_internal_security_policies;
-    private long _abort_with_reason;
-    private long __dyld_is_memory_immutable;
-
-    private long _os_system_version_get_current_version;
-    private long _dyld_get_active_platform;
-    private long __os_log_set_nscf_formatter;
-    private long _dyld_has_inserted_or_interposing_libraries;
-    private long __pthread_setspecific_static;
-    private long _os_log_shim_enabled;
-    private long _os_unfair_lock_assert_owner;
-    private long _os_unfair_lock_assert_not_owner;
-    private long _os_log_create;
-    private long _os_log_type_enabled;
-    private long _xpc_copy_entitlement_for_self;
-    private long _xpc_connection_activate;
-    private long __CFNotificationCenterRegisterDependentNotificationList;
-    private long __CFLogvEx3;
-    private long _voucher_copy;
     private long _dyld_image_header_containing_address;
 
     @Override
@@ -785,344 +786,7 @@ public class Dyld64 extends Dyld {
             }
             return _dyld_image_header_containing_address;
         }
-        if ("_voucher_copy".equals(symbolName)) {
-            if (_voucher_copy == 0) {
-                _voucher_copy = svcMemory.registerSvc(new Arm64Svc("voucher_copy") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        return 0;
-                    }
-                }).peer;
-            }
-            return _voucher_copy;
-        }
-        if ("__CFLogvEx3".equals(symbolName)) {
-            if (__CFLogvEx3 == 0) {
-                __CFLogvEx3 = svcMemory.registerSvc(new Arm64Svc("CFLogvEx3") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        return 0;
-                    }
-                }).peer;
-            }
-            return __CFLogvEx3;
-        }
-        if ("__CFNotificationCenterRegisterDependentNotificationList".equals(symbolName)) {
-            if (__CFNotificationCenterRegisterDependentNotificationList == 0) {
-                __CFNotificationCenterRegisterDependentNotificationList = svcMemory.registerSvc(new Arm64Svc("CFNotificationCenterRegisterDependentNotificationList") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        return 0;
-                    }
-                }).peer;
-            }
-            return __CFNotificationCenterRegisterDependentNotificationList;
-        }
-        if ("_xpc_connection_activate".equals(symbolName)) {
-            if (_xpc_connection_activate == 0) {
-                _xpc_connection_activate = svcMemory.registerSvc(new Arm64Svc("xpc_connection_activate") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        return 0;
-                    }
-                }).peer;
-            }
-            return _xpc_connection_activate;
-        }
-        if ("_xpc_copy_entitlement_for_self".equals(symbolName)) {
-            if (_xpc_copy_entitlement_for_self == 0) {
-                _xpc_copy_entitlement_for_self = svcMemory.registerSvc(new Arm64Svc("xpc_copy_entitlement_for_self") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        return 0;
-                    }
-                }).peer;
-            }
-            return _xpc_copy_entitlement_for_self;
-        }
-        if ("_os_log_type_enabled".equals(symbolName)) {
-            if (_os_log_type_enabled == 0) {
-                _os_log_type_enabled = svcMemory.registerSvc(new Arm64Svc("os_log_type_enabled") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        return 0;
-                    }
-                }).peer;
-            }
-            return _os_log_type_enabled;
-        }
-        if ("_os_log_create".equals(symbolName)) {
-            if (_os_log_create == 0) {
-                _os_log_create = svcMemory.registerSvc(new Arm64Svc("os_log_create") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        return 0;
-                    }
-                }).peer;
-            }
-            return _os_log_create;
-        }
-        if ("_os_unfair_lock_assert_not_owner".equals(symbolName)) {
-            if (_os_unfair_lock_assert_not_owner == 0) {
-                _os_unfair_lock_assert_not_owner = svcMemory.registerSvc(new Arm64Svc("os_unfair_lock_assert_not_owner") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        return 0;
-                    }
-                }).peer;
-            }
-            return _os_unfair_lock_assert_not_owner;
-        }
-        if ("_os_unfair_lock_assert_owner".equals(symbolName)) {
-            if (_os_unfair_lock_assert_owner == 0) {
-                _os_unfair_lock_assert_owner= svcMemory.registerSvc(new Arm64Svc("os_unfair_lock_assert_owner") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        return 0;
-                    }
-                }).peer;
-            }
-            return _os_unfair_lock_assert_owner;
-        }
-        if ("_os_log_shim_enabled".equals(symbolName)) {
-            if (_os_log_shim_enabled == 0) {
-                _os_log_shim_enabled = svcMemory.registerSvc(new Arm64Svc("os_log_shim_enabled") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        return 0;
-                    }
-                }).peer;
-            }
-            return _os_log_shim_enabled;
-        }
-        if ("__pthread_setspecific_static".equals(symbolName)) {
-            if (__pthread_setspecific_static == 0) {
-                __pthread_setspecific_static = svcMemory.registerSvc(new Arm64Svc("pthread_setspecific_static") {
-                    private final long[] tsd = new long[128];
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        RegisterContext context = emulator.getContext();
-                        int key = context.getIntArg(0);
-                        long value = context.getLongArg(1);
-                        tsd[key] = value;
-                        return 0;
-                    }
-                }).peer;
-            }
-            return __pthread_setspecific_static;
-        }
-        if ("_dyld_has_inserted_or_interposing_libraries".equals(symbolName)) {
-            if (_dyld_has_inserted_or_interposing_libraries == 0) {
-                _dyld_has_inserted_or_interposing_libraries = svcMemory.registerSvc(new Arm64Svc("dyld_has_inserted_or_interposing_libraries") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        return 0;
-                    }
-                }).peer;
-            }
-            return _dyld_has_inserted_or_interposing_libraries;
-        }
-        if ("__os_log_set_nscf_formatter".equals(symbolName)) {
-            if (__os_log_set_nscf_formatter == 0) {
-                __os_log_set_nscf_formatter = svcMemory.registerSvc(new Arm64Svc("os_log_set_nscf_formatter") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        return 0;
-                    }
-                }).peer;
-            }
-            return __os_log_set_nscf_formatter;
-        }
-        if ("_dyld_get_active_platform".equals(symbolName)) {
-            if (_dyld_get_active_platform == 0) {
-                _dyld_get_active_platform = svcMemory.registerSvc(new Arm64Svc("dyld_get_active_platform") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        return 2; // PLATFORM_IOS
-                    }
-                }).peer;
-            }
-            return _dyld_get_active_platform;
-        }
-        if ("_os_unfair_lock_unlock".equals(symbolName)) {
-            if (_os_unfair_lock_unlock == 0) {
-                _os_unfair_lock_unlock = svcMemory.registerSvc(new Arm64Svc("os_unfair_lock_unlock") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        RegisterContext context = emulator.getContext();
-                        Pointer lock = context.getPointerArg(0);
-                        if (log.isDebugEnabled()) {
-                            log.debug("_os_unfair_lock_unlock lock={}, LR={}", lock, context.getLRPointer());
-                        }
-                        return 0;
-                    }
-                }).peer;
-            }
-            return _os_unfair_lock_unlock;
-        }
-        if ("_os_unfair_lock_lock_with_options".equals(symbolName)) {
-            if (_os_unfair_lock_lock_with_options == 0) {
-                _os_unfair_lock_lock_with_options = svcMemory.registerSvc(new Arm64Svc("os_unfair_lock_lock_with_options") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        RegisterContext context = emulator.getContext();
-                        Pointer lock = context.getPointerArg(0);
-                        int options = context.getIntArg(1);
-                        if (log.isDebugEnabled()) {
-                            log.debug("_os_unfair_lock_lock_with_options lock={}, options=0x{}", lock, Integer.toHexString(options));
-                        }
-                        return 0;
-                    }
-                }).peer;
-            }
-            return _os_unfair_lock_lock_with_options;
-        }
-        if ("_dyld_program_sdk_at_least".equals(symbolName)) {
-            if (_dyld_program_sdk_at_least == 0) {
-                _dyld_program_sdk_at_least = svcMemory.registerSvc(new Arm64Svc("_dyld_program_sdk_at_least") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        RegisterContext context = emulator.getContext();
-                        long version = context.getLongArg(0);
-                        if (log.isDebugEnabled()) {
-                            log.debug("_dyld_program_sdk_at_least version=0x{}", Long.toHexString(version));
-                        }
-                        return 0;
-                    }
-                }).peer;
-            }
-            return _dyld_program_sdk_at_least;
-        }
-        if ("libswiftCore.dylib".equals(libraryName)) {
-            if ("_os_system_version_get_current_version".equals(symbolName)) {
-                if (_os_system_version_get_current_version == 0) {
-                    _os_system_version_get_current_version = svcMemory.registerSvc(new Arm64Svc("os_system_version_get_current_version") {
-                        @Override
-                        public long handle(Emulator<?> emulator) {
-                            RegisterContext context = emulator.getContext();
-                            Pointer pointer = context.getPointerArg(0);
-                            // 7.1.0
-                            SystemVersion systemVersion = new SystemVersion(pointer);
-                            systemVersion.major = 7;
-                            systemVersion.minor = 1;
-                            systemVersion.patch = 0;
-                            systemVersion.pack();
-                            return 0;
-                        }
-                    }).peer;
-                }
-                return _os_system_version_get_current_version;
-            }
-        }
-        if ("__dyld_is_memory_immutable".equals(symbolName)) {
-            if (__dyld_is_memory_immutable == 0) {
-                __dyld_is_memory_immutable = svcMemory.registerSvc(new Arm64Svc("dyld_is_memory_immutable") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        RegisterContext context = emulator.getContext();
-                        UnidbgPointer addr = context.getPointerArg(0);
-                        long length = context.getIntArg(1);
-                        if (log.isDebugEnabled()) {
-                            log.debug("dyld_is_memory_immutable addr={}, length={}", addr, length);
-                        }
-                        return 0;
-                    }
-                }).peer;
-            }
-            return __dyld_is_memory_immutable;
-        }
-        if ("_clock_gettime_nsec_np".equals(symbolName)) {
-            if (_clock_gettime_nsec_np == 0) {
-                _clock_gettime_nsec_np = svcMemory.registerSvc(new Arm64Svc("clock_gettime_nsec_np") {
-                    @Override
-                    public long handle(Emulator<?> emulator) {
-                        RegisterContext context = emulator.getContext();
-                        int clock_id = context.getIntArg(0);
-                        switch (clock_id) {
-                            case DarwinSyscall.CLOCK_REALTIME:
-                            case DarwinSyscall.CLOCK_REALTIME_ALARM:
-                                return System.currentTimeMillis() * 1000000L;
-                            case DarwinSyscall.CLOCK_MONOTONIC_RAW:
-                            case DarwinSyscall.CLOCK_MONOTONIC:
-                                return System.nanoTime() - DarwinSyscall.nanoTime;
-                            default:
-                                throw new UnsupportedOperationException("clock_id=" + clock_id);
-                        }
-                    }
-                }).peer;
-            }
-            return _clock_gettime_nsec_np;
-        }
         if ("libobjc.A.dylib".equals(libraryName)) {
-            if ("_abort_with_reason".equals(symbolName)) {
-                if (_abort_with_reason == 0) {
-                    _abort_with_reason = svcMemory.registerSvc(new Arm64Svc("abort_with_reason") {
-                        @Override
-                        public long handle(Emulator<?> emulator) {
-                            RegisterContext context = emulator.getContext();
-                            int reason_namespace = context.getIntArg(0);
-                            long reason_code = context.getLongArg(1);
-                            Pointer reason_string = context.getPointerArg(2);
-                            long reason_flags = context.getLongArg(3);
-                            String msg = "abort_with_reason namespace=" + reason_namespace + ", code=" + reason_code + ", string=" + reason_string.getString(0) + ", flags=0x" + Long.toHexString(reason_flags);
-                            System.err.println(msg);
-                            emulator.attach().debug(msg);
-                            return 0;
-                        }
-                    }).peer;
-                }
-                return _abort_with_reason;
-            }
-            if ("__dyld_for_each_objc_protocol".equals(symbolName)) {
-                if (__dyld_for_each_objc_protocol == 0) {
-                    __dyld_for_each_objc_protocol = svcMemory.registerSvc(new Arm64Svc("dyld_for_each_objc_protocol") {
-                        @Override
-                        public long handle(Emulator<?> emulator) {
-                            RegisterContext context = emulator.getContext();
-                            Pointer protocolName = context.getPointerArg(0);
-                            Pointer callback = context.getPointerArg(1);
-                            if (log.isDebugEnabled()) {
-                                log.debug("dyld_for_each_objc_protocol protocolName={}, callback={}", protocolName.getString(0), callback);
-                            }
-                            return 0;
-                        }
-                    }).peer;
-                }
-                return __dyld_for_each_objc_protocol;
-            }
-            if ("__dyld_for_each_objc_class".equals(symbolName)) {
-                if (__dyld_for_each_objc_class == 0) {
-                    __dyld_for_each_objc_class = svcMemory.registerSvc(new Arm64Svc("dyld_for_each_objc_class") {
-                        @Override
-                        public long handle(Emulator<?> emulator) {
-                            RegisterContext context = emulator.getContext();
-                            Pointer className = context.getPointerArg(0);
-                            Pointer callback = context.getPointerArg(1);
-                            if (log.isDebugEnabled()) {
-                                log.debug("dyld_for_each_objc_class className={}, callback={}", className.getString(0), callback);
-                            }
-                            return 0;
-                        }
-                    }).peer;
-                }
-                return __dyld_for_each_objc_class;
-            }
-            if ("_os_variant_allows_internal_security_policies".equals(symbolName)) {
-                if (_os_variant_allows_internal_security_policies == 0) {
-                    _os_variant_allows_internal_security_policies = svcMemory.registerSvc(new Arm64Svc("os_variant_allows_internal_security_policies") {
-                        @Override
-                        public long handle(Emulator<?> emulator) {
-                            RegisterContext context = emulator.getContext();
-                            Pointer subsystem = context.getPointerArg(0);
-                            if (log.isDebugEnabled()) {
-                                log.debug("_os_variant_allows_internal_security_policies subsystem={}", subsystem.getString(0));
-                            }
-                            return 0;
-                        }
-                    }).peer;
-                }
-                return _os_variant_allows_internal_security_policies;
-            }
             if ("__dyld_get_prog_image_header".equals(symbolName)) {
                 if (__dyld_get_prog_image_header == 0) {
                     __dyld_get_prog_image_header = svcMemory.registerSvc(new Arm64Svc("dyld_get_prog_image_header") {
@@ -1139,33 +803,6 @@ public class Dyld64 extends Dyld {
                 }
                 return __dyld_get_prog_image_header;
             }
-            if ("__dyld_get_objc_selector".equals(symbolName)) {
-                if (__dyld_get_objc_selector == 0) {
-                    __dyld_get_objc_selector = svcMemory.registerSvc(new Arm64Svc("dyld_get_objc_selector") {
-                        @Override
-                        public long handle(Emulator<?> emulator) {
-                            EditableArm64RegisterContext context = emulator.getContext();
-                            long selName = context.getLongArg(0);
-                            if (log.isDebugEnabled()) {
-                                log.debug("dyld_get_objc_selector selName=0x{}", Long.toHexString(selName));
-                            }
-                            return 0;
-                        }
-                    }).peer;
-                }
-                return __dyld_get_objc_selector;
-            }
-            if ("__dyld_get_shared_cache_range".equals(symbolName)) {
-                if (__dyld_get_shared_cache_range == 0) {
-                    __dyld_get_shared_cache_range = svcMemory.registerSvc(new Arm64Svc("dyld_get_shared_cache_range") {
-                        @Override
-                        public long handle(Emulator<?> emulator) {
-                            return 0;
-                        }
-                    }).peer;
-                }
-                return __dyld_get_shared_cache_range;
-            }
             /*
              * Note: only for use by objc runtime
              * Register handlers to be called when objc images are mapped, unmapped, and initialized.
@@ -1178,203 +815,17 @@ public class Dyld64 extends Dyld {
              */
             if ("__dyld_objc_notify_register".equals(symbolName)) {
                 if (__dyld_objc_notify_register == 0) {
-                    __dyld_objc_notify_register = svcMemory.registerSvc(new Arm64Svc("dyld_objc_notify_register") {
-                        private MemoryBlock block;
-                        private final List<MachOModule> list = new ArrayList<>(10);
-                        private final boolean objcNotifyInit = false;
+                    __dyld_objc_notify_register = svcMemory.registerSvc(new ObjcRegisterSvc("dyld_objc_notify_register") {
                         @Override
-                        public UnidbgPointer onRegister(SvcMemory svcMemory, int svcNumber) {
-                            try (Keystone keystone = new Keystone(KeystoneArchitecture.Arm64, KeystoneMode.LittleEndian)) {
-                                KeystoneEncoded encoded = keystone.assemble(Arrays.asList(
-                                        "sub sp, sp, #0x10",
-                                        "stp x29, x30, [sp]",
-                                        "svc #0x" + Integer.toHexString(svcNumber),
-
-                                        "blr x13", // call (*_dyld_objc_notify_mapped)(unsigned count, const char* const paths[], const struct mach_header* const mh[]);
-
-                                        "ldr x13, [sp]",
-                                        "add sp, sp, #0x8", // manipulated stack in dyld_objc_notify_register
-                                        "cmp x13, #0",
-                                        "b.eq #0x30",
-                                        "adr lr, #-0x10", // jump to ldr x13, [sp]
-                                        "ldp x0, x1, [sp]",
-                                        "add sp, sp, #0x10",
-                                        "br x13", // call _dyld_objc_notify_init
-
-                                        "mov x8, #0",
-                                        "mov x12, #0x" + Integer.toHexString(svcNumber),
-                                        "mov x16, #0x" + Integer.toHexString(Svc.POST_CALLBACK_SYSCALL_NUMBER),
-                                        "svc #0",
-
-                                        "ldp x29, x30, [sp]",
-                                        "add sp, sp, #0x10",
-                                        "ret"));
-                                byte[] code = encoded.getMachineCode();
-                                UnidbgPointer pointer = svcMemory.allocate(code.length, "dyld_objc_notify_register");
-                                pointer.write(0, code, 0, code.length);
-                                if (log.isDebugEnabled()) {
-                                    log.debug("_dyld_objc_notify_register pointer={}", pointer);
-                                }
-                                return pointer;
-                            }
-                        }
-                        @Override
-                        public long handle(Emulator<?> emulator) {
-                            if (block != null) {
-                                throw new IllegalStateException();
-                            }
-
-                            EditableArm64RegisterContext context = emulator.getContext();
-                            UnidbgPointer mapped = context.getPointerArg(0);
-                            UnidbgPointer init = context.getPointerArg(1);
-                            UnidbgPointer unmapped = context.getPointerArg(2);
-                            if (mapped == null || init == null) {
-                                throw new IllegalStateException();
-                            }
-
-                            if (log.isDebugEnabled()) {
-                                log.debug("__dyld_objc_notify_register mapped={}, init={}, unmapped={}", mapped, init, unmapped);
-                            }
-                            MachOLoader loader = (MachOLoader) emulator.getMemory();
-                            loader._objcNotifyMapped = mapped;
-                            loader._objcNotifyInit = init;
-                            for (MachOModule mm : loader.modules.values()) {
-                                if (!mm.isVirtual()) {
-                                    list.add(mm);
-                                }
-                            }
-                            Collections.reverse(list);
-
-                            Pointer pointer = context.getStackPointer();
-                            try {
-                                pointer = pointer.share(-8); // NULL-terminated
-                                pointer.setLong(0, 0);
-
-                                if (objcNotifyInit) {
-                                    for (MachOModule mm : list) {
-                                        // typedef void (*_dyld_objc_notify_init)(const char* path, const struct mach_header* mh);
-                                        pointer = pointer.share(-8);
-                                        pointer.setLong(0, mm.machHeader);
-                                        pointer = pointer.share(-8);
-                                        pointer.setPointer(0, mm.createPathMemory(svcMemory));
-                                        pointer = pointer.share(-8); // _dyld_objc_notify_init
-                                        pointer.setPointer(0, init);
-                                    }
-                                }
-                            } finally {
-                                context.setStackPointer(pointer);
-                            }
-
-                            block = emulator.getMemory().malloc(16 * list.size(), true);
-                            UnidbgPointer paths = block.getPointer();
-                            UnidbgPointer mh = paths.share(8L * list.size(), 8L * list.size());
-                            for (int i = 0; i < list.size(); i++) {
-                                MachOModule mm = list.get(i);
-                                paths.setPointer(i * 8L, mm.createPathMemory(svcMemory));
-                                mh.setLong(i * 8L, mm.machHeader);
-                            }
-
-                            context.setXLong(1, UnidbgPointer.nativeValue(paths));
-                            context.setXLong(2, UnidbgPointer.nativeValue(mh));
-                            context.setXLong(13, UnidbgPointer.nativeValue(mapped));
-                            return list.size();
-                        }
-                        @Override
-                        public void handlePostCallback(Emulator<?> emulator) {
-                            super.handlePostCallback(emulator);
-
-                            if (block == null) {
-                                throw new IllegalStateException();
-                            }
-                            for (MachOModule mm : list) {
-                                mm.objcNotifyMapped = true;
-                                mm.objcNotifyInit = objcNotifyInit;
-                            }
-                            list.clear();
-                            block.free();
-                            block = null;
+                        ObjcCallbacks createCallbacks(RegisterContext context) {
+                            return new ObjcCallbacks(context.getLongArg(0), context.getLongArg(1));
                         }
                     }).peer;
                 }
                 return __dyld_objc_notify_register;
             }
-            if ("_os_unfair_recursive_lock_tryunlock4objc".equals(symbolName)) {
-                if (_os_unfair_recursive_lock_tryunlock4objc == 0) {
-                    _os_unfair_recursive_lock_tryunlock4objc = svcMemory.registerSvc(new Arm64Svc("os_unfair_recursive_lock_tryunlock4objc") {
-                        @Override
-                        public long handle(Emulator<?> emulator) {
-                            if (log.isDebugEnabled()) {
-                                log.debug("os_unfair_recursive_lock_tryunlock4objc");
-                            }
-                            return 1;
-                        }
-                    }).peer;
-                }
-                return _os_unfair_recursive_lock_tryunlock4objc;
-            }
-            if ("_os_unfair_recursive_lock_lock_with_options".equals(symbolName)) {
-                if (_os_unfair_recursive_lock_lock_with_options == 0) {
-                    _os_unfair_recursive_lock_lock_with_options = svcMemory.registerSvc(new Arm64Svc("os_unfair_recursive_lock_lock_with_options") {
-                        @Override
-                        public long handle(Emulator<?> emulator) {
-                            if (log.isDebugEnabled()) {
-                                log.debug("os_unfair_recursive_lock_lock_with_options");
-                            }
-                            return 0;
-                        }
-                    }).peer;
-                }
-                return _os_unfair_recursive_lock_lock_with_options;
-            }
-            if ("_os_unfair_recursive_lock_unlock".equals(symbolName)) {
-                if (_os_unfair_recursive_lock_unlock == 0) {
-                    _os_unfair_recursive_lock_unlock = svcMemory.registerSvc(new Arm64Svc("os_unfair_recursive_lock_unlock") {
-                        @Override
-                        public long handle(Emulator<?> emulator) {
-                            if (log.isDebugEnabled()) {
-                                log.debug("os_unfair_recursive_lock_unlock");
-                            }
-                            return 0;
-                        }
-                    }).peer;
-                }
-                return _os_unfair_recursive_lock_unlock;
-            }
-            if ("__os_feature_enabled_simple_impl".equals(symbolName)) {
-                if (__os_feature_enabled_simple_impl == 0) {
-                    __os_feature_enabled_simple_impl = svcMemory.registerSvc(new Arm64Svc("os_feature_enabled_simple_impl") {
-                        @Override
-                        public long handle(Emulator<?> emulator) {
-                            RegisterContext context = emulator.getContext();
-                            Pointer domain = context.getPointerArg(0);
-                            Pointer feature = context.getPointerArg(1);
-                            int status = context.getIntArg(2);
-                            if (log.isDebugEnabled()) {
-                                log.debug("__os_feature_enabled_simple_impl domain={}, feature={}, status={}", domain.getString(0), feature.getString(0), status);
-                            }
-                            return 0;
-                        }
-                    }).peer;
-                }
-                return __os_feature_enabled_simple_impl;
-            }
         }
-        if ("libsystem_c.dylib".equals(libraryName)) {
-            if ("_abort".equals(symbolName)) {
-                if (_abort == 0) {
-                    _abort = svcMemory.registerSvc(new Arm64Svc("abort") {
-                        @Override
-                        public long handle(Emulator<?> emulator) {
-                            System.err.println("abort");
-                            emulator.attach().debug("abort() called");
-                            emulator.getBackend().reg_write(Arm64Const.UC_ARM64_REG_LR, emulator.getReturnAddress());
-                            return 0;
-                        }
-                    }).peer;
-                }
-                return _abort;
-            }
-        } else if ("libsystem_asl.dylib".equals(libraryName)) {
+        if ("libsystem_asl.dylib".equals(libraryName)) {
             if ("_asl_open".equals(symbolName)) {
                 if (_asl_open == 0) {
                     _asl_open = svcMemory.registerSvc(new Arm64Hook() {
@@ -1385,7 +836,7 @@ public class Dyld64 extends Dyld {
                             Pointer facility = context.getPointerArg(1);
                             int opts = context.getIntArg(2);
                             if (log.isDebugEnabled()) {
-                                log.debug("_asl_open ident={}, facility={}, opts=0x{}", ident == null ? null : ident.getString(0), facility.getString(0), Integer.toHexString(opts));
+                                log.debug("_asl_open ident={}, facility={}, opts=0x{}", ident == null ? null : ident.getString(0), facility == null ? null : facility.getString(0), Integer.toHexString(opts));
                             }
                             context.setXLong(2, opts | ASL_OPT_STDERR);
                             return HookStatus.RET(emulator, old);

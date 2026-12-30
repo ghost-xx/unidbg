@@ -1,6 +1,5 @@
 package com.github.unidbg;
 
-import com.github.unidbg.arm.backend.Backend;
 import com.github.unidbg.memory.MemRegion;
 import com.github.unidbg.memory.SvcMemory;
 import com.github.unidbg.pointer.UnidbgPointer;
@@ -52,8 +51,23 @@ public abstract class Module {
         return libraryFile == null ? 0 : libraryFile.getFileSize();
     }
 
+    /**
+     * The file the module was loaded from; null for a module made in Java.
+     */
+    public LibraryFile getLibraryFile() {
+        return libraryFile;
+    }
+
+    /**
+     * Where its memory starts, with the header of its file. A file may ask for an address behind {@link #base}, above all a
+     * program that only runs at the addresses in it, for which the base is 0.
+     */
     public long getBaseHeader() {
         return base;
+    }
+
+    public boolean contains(long address) {
+        return address >= getBaseHeader() && address < base + size;
     }
 
     public final List<MemRegion> getRegions() {
@@ -123,6 +137,14 @@ public abstract class Module {
         return --referenceCount;
     }
 
+    /**
+     * @return gives this back how often the current process has opened it
+     */
+    public final Runnable saveReferenceCount() {
+        int count = referenceCount;
+        return () -> referenceCount = count;
+    }
+
     private boolean forceCallInit;
 
     public boolean isForceCallInit() {
@@ -132,12 +154,6 @@ public abstract class Module {
     @SuppressWarnings("unused")
     public void setForceCallInit() {
         this.forceCallInit = true;
-    }
-
-    public final void unload(Backend backend) {
-        for (MemRegion region : regions) {
-            backend.mem_unmap(region.begin, region.end - region.begin);
-        }
     }
 
     public Collection<Module> getNeededLibraries() {
@@ -161,13 +177,17 @@ public abstract class Module {
     public abstract String getPath();
 
     /**
-     * 注册符号
-     * @param symbolName 符号名称
-     * @param address 符号的内存地址
+     * Add a symbol the module does not have, or replace one of its own: what is linked from then on gets this address.
+     * {@link #findSymbolByName(String)} and dlsym find an added symbol too; for a replaced one they still give the original.
+     * @param symbolName name of the symbol
+     * @param address address of the symbol in memory
      */
     public abstract void registerSymbol(String symbolName, long address);
 
     public final UnidbgPointer createPathMemory(SvcMemory svcMemory) {
+        if (this.pathPointer == null) {
+            this.pathPointer = findPathMemory();
+        }
         if (this.pathPointer == null) {
             byte[] bytes = getPath().getBytes(StandardCharsets.UTF_8);
             byte[] path = Arrays.copyOf(bytes, bytes.length + 1);
@@ -175,6 +195,13 @@ public abstract class Module {
             this.pathPointer.write(0, path, 0, path.length);
         }
         return this.pathPointer;
+    }
+
+    /**
+     * @return the path in memory that is there already, null when it has to be written
+     */
+    protected UnidbgPointer findPathMemory() {
+        return null;
     }
 
     public static Number emulateFunction(Emulator<?> emulator, long address, Object... args) {
@@ -208,10 +235,25 @@ public abstract class Module {
      */
     public abstract int virtualMemoryAddressToFileOffset(long offset);
 
-    protected InitFunctionListener initFunctionListener;
+    private InitFunctionListener initFunctionListener;
 
     public void setInitFunctionListener(InitFunctionListener initFunctionListener) {
         this.initFunctionListener = initFunctionListener;
+    }
+
+    private int initIndex; // of the init function that is called next, for the listener
+
+    final void startInitFunction(long address) {
+        if (initFunctionListener != null) {
+            initFunctionListener.onPreCallInitFunction(this, address, initIndex);
+        }
+    }
+
+    final void endInitFunction(long address) {
+        if (initFunctionListener != null) {
+            initFunctionListener.onPostCallInitFunction(this, address, initIndex);
+        }
+        initIndex++;
     }
 
 }

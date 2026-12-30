@@ -7,19 +7,21 @@ import com.github.unidbg.pointer.UnidbgPointer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Objects;
+import java.util.TreeSet;
 
 public class DvmClass extends DvmObject<Class<?>> {
 
     private static final Logger log = LoggerFactory.getLogger(DvmClass.class);
 
     private static final String ROOT_CLASS = "java/lang/Class";
+    private static final String OBJECT_CLASS = "java/lang/Object";
 
     public final BaseVM vm;
-    private final DvmClass superClass;
-    private final DvmClass[] interfaceClasses;
+    private DvmClass superClass;
+    private DvmClass[] interfaceClasses;
     private final String className;
 
     protected DvmClass(BaseVM vm, String className, DvmClass superClass, DvmClass[] interfaceClasses) {
@@ -32,6 +34,26 @@ public class DvmClass extends DvmObject<Class<?>> {
         this.superClass = superClass;
         this.interfaceClasses = interfaceClasses;
         this.className = className;
+    }
+
+    /**
+     * Completes a class that was made without them, like one that native code found first.
+     */
+    final void setSuperClasses(DvmClass superClass, DvmClass[] interfaceClasses) {
+        if (this.superClass == null && isNotInstance(superClass)) {
+            this.superClass = superClass;
+        }
+        if (this.interfaceClasses.length == 0 && Arrays.stream(interfaceClasses).allMatch(this::isNotInstance)) {
+            this.interfaceClasses = interfaceClasses;
+        }
+    }
+
+    private boolean isNotInstance(DvmClass superClass) {
+        if (superClass.isInstance(this)) {
+            log.warn("{} is not made a super class of {}, which is one of its own", superClass, this);
+            return false;
+        }
+        return true;
     }
 
     @SuppressWarnings("unused")
@@ -70,157 +92,97 @@ public class DvmClass extends DvmObject<Class<?>> {
         if (log.isDebugEnabled()) {
             log.debug("allocObject signature={}", signature);
         }
-        BaseVM vm = this.vm;
-        return checkJni(vm, this).allocObject(vm, this, signature);
+        return checkJni().allocObject(vm, this, signature);
     }
 
-    private final Map<Integer, DvmMethod> staticMethodMap = new HashMap<>();
+    // The ids of the members, by their signature.
+    private final Map<String, Long> staticMethods = new HashMap<>();
+    private final Map<String, Long> methods = new HashMap<>();
+    private final Map<String, Long> staticFields = new HashMap<>();
+    private final Map<String, Long> fields = new HashMap<>();
 
-    final DvmMethod getStaticMethod(int hash) {
-        DvmMethod method = staticMethodMap.get(hash);
-        if (method == null && superClass != null) {
-            method = superClass.getStaticMethod(hash);
-        }
-        if (method == null) {
-            for (DvmClass interfaceClass : interfaceClasses) {
-                method = interfaceClass.getStaticMethod(hash);
-                if (method != null) {
-                    break;
-                }
-            }
-        }
-        return method;
-    }
-
-    int getStaticMethodID(String methodName, String args) {
+    long getStaticMethodID(String methodName, String args) {
         String signature = getClassName() + "->" + methodName + args;
-        int hash = vm.hash(signature);
-        if (log.isDebugEnabled()) {
-            log.debug("getStaticMethodID signature={}, hash=0x{}", signature, Long.toHexString(hash));
+        if (!isMethodType(args) || !checkJni().acceptMethod(this, signature, true)) {
+            return noSuchMethod("static", methodName, args);
         }
-        if (checkJni(vm, this).acceptMethod(this, signature, true)) {
-            if (!staticMethodMap.containsKey(hash)) {
-                staticMethodMap.put(hash, new DvmMethod(this, methodName, args, true));
-            }
-            return hash;
-        } else {
-            return 0;
-        }
+        return getMethodID(staticMethods, signature, methodName, args, true);
     }
 
-    private final Map<Integer, DvmMethod> methodMap = new HashMap<>();
-
-    final DvmMethod getMethod(int hash) {
-        DvmMethod method = methodMap.get(hash);
-        if (method == null && superClass != null) {
-            method = superClass.getMethod(hash);
-        }
-        if (method == null) {
-            for (DvmClass interfaceClass : interfaceClasses) {
-                method = interfaceClass.getMethod(hash);
-                if (method != null) {
-                    break;
-                }
-            }
-        }
-        return method;
-    }
-
-    int getMethodID(String methodName, String args) {
+    long getMethodID(String methodName, String args) {
         String signature = getClassName() + "->" + methodName + args;
-        int hash = vm.hash(signature);
+        if (!isMethodType(args) || vm.jni != null && !vm.jni.acceptMethod(this, signature, false)) {
+            return noSuchMethod("non-static", methodName, args);
+        }
+        return getMethodID(methods, signature, methodName, args, false);
+    }
+
+    /**
+     * Native code asks for methods with types that no method can have too, like {@code Ljava/lang/String;}.
+     */
+    private static boolean isMethodType(String args) {
+        return args.startsWith("(");
+    }
+
+    private long noSuchMethod(String kind, String methodName, String args) {
+        vm.throwException(vm.resolveClass("java/lang/NoSuchMethodError").newObject("no " + kind + " method \"L" + getClassName() + ";." + methodName + args + "\""));
+        return 0;
+    }
+
+    private long getMethodID(Map<String, Long> ids, String signature, String methodName, String args, boolean isStatic) {
+        Long id = ids.get(signature);
+        if (id == null) {
+            id = vm.addMethod(new DvmMethod(this, methodName, args, isStatic), findNative(methodName, args));
+            ids.put(signature, id);
+        }
         if (log.isDebugEnabled()) {
-            log.debug("getMethodID signature={}, hash=0x{}", signature, Long.toHexString(hash));
+            log.debug("getMethodID signature={}, isStatic={}, id=0x{}", signature, isStatic, Long.toHexString(id));
         }
-        if (vm.jni == null || vm.jni.acceptMethod(this, signature, false)) {
-            if (!methodMap.containsKey(hash)) {
-                methodMap.put(hash, new DvmMethod(this, methodName, args, false));
-            }
-            return hash;
-        } else {
-            return 0;
-        }
+        return id;
     }
 
-    private final Map<Integer, DvmField> fieldMap = new HashMap<>();
-
-    final DvmField getField(int hash) {
-        DvmField field = fieldMap.get(hash);
-        if (field == null && superClass != null) {
-            field = superClass.getField(hash);
-        }
-        if (field == null) {
-            for (DvmClass interfaceClass : interfaceClasses) {
-                field = interfaceClass.getField(hash);
-                if (field != null) {
-                    break;
-                }
-            }
-        }
-        return field;
+    long getStaticFieldID(String fieldName, String fieldType) {
+        return getFieldID(staticFields, fieldName, fieldType, true);
     }
 
-    int getFieldID(String fieldName, String fieldType) {
+    long getFieldID(String fieldName, String fieldType) {
+        return getFieldID(fields, fieldName, fieldType, false);
+    }
+
+    private long getFieldID(Map<String, Long> ids, String fieldName, String fieldType, boolean isStatic) {
         String signature = getClassName() + "->" + fieldName + ":" + fieldType;
-        int hash = vm.hash(signature);
-        if (log.isDebugEnabled()) {
-            log.debug("getFieldID signature={}, hash=0x{}", signature, Long.toHexString(hash));
-        }
-        if (vm.jni == null || vm.jni.acceptField(this, signature, false)) {
-            if (!fieldMap.containsKey(hash)) {
-                fieldMap.put(hash, new DvmField(this, fieldName, fieldType, false));
-            }
-            return hash;
-        } else {
+        if (vm.jni != null && !vm.jni.acceptField(this, signature, isStatic)) {
+            vm.throwException(vm.resolveClass("java/lang/NoSuchFieldError").newObject("no \"" + fieldType + "\" field \"" + fieldName + "\" in class \"L" + getClassName() + ";\" or its superclasses"));
             return 0;
         }
-    }
-
-    private final Map<Integer, DvmField> staticFieldMap = new HashMap<>();
-
-    final DvmField getStaticField(int hash) {
-        DvmField field = staticFieldMap.get(hash);
-        if (field == null && superClass != null) {
-            field = superClass.getStaticField(hash);
+        Long id = ids.get(signature);
+        if (id == null) {
+            id = vm.addField(new DvmField(this, fieldName, fieldType, isStatic));
+            ids.put(signature, id);
         }
-        if (field == null) {
-            for (DvmClass interfaceClass : interfaceClasses) {
-                field = interfaceClass.getStaticField(hash);
-                if (field != null) {
-                    break;
-                }
-            }
-        }
-        return field;
-    }
-
-    int getStaticFieldID(String fieldName, String fieldType) {
-        String signature = getClassName() + "->" + fieldName + ":" + fieldType;
-        int hash = vm.hash(signature);
         if (log.isDebugEnabled()) {
-            log.debug("getStaticFieldID signature={}, hash=0x{}", signature, Long.toHexString(hash));
+            log.debug("getFieldID signature={}, isStatic={}, id=0x{}", signature, isStatic, Long.toHexString(id));
         }
-        if (vm.jni == null || vm.jni.acceptField(this, signature, true)) {
-            if (!staticFieldMap.containsKey(hash)) {
-                staticFieldMap.put(hash, new DvmField(this, fieldName, fieldType, true));
-            }
-            return hash;
-        } else {
-            return 0;
-        }
+        return id;
     }
 
-    @Override
-    public boolean equals(Object o) {
-        if (this == o) return true;
-        if (o == null || getClass() != o.getClass()) return false;
-        DvmClass dvmClass = (DvmClass) o;
-        return Objects.equals(getClassName(), dvmClass.getClassName());
+    /**
+     * @param methodName {@code <init>} for a constructor.
+     * @param args the types of the arguments and of the result, like {@code (Ljava/lang/String;I)V}.
+     * @return a java.lang.reflect.Method or Constructor for a {@link Jni} to return, whose method FromReflectedMethod finds.
+     */
+    @SuppressWarnings("unused")
+    public DvmObject<?> newReflectedMethod(String methodName, String args, boolean isStatic) {
+        return new DvmMethod(this, methodName, args, isStatic).newReflectedMethod();
     }
 
-    @Override
-    public int hashCode() {
-        return vm.hash(getClassName());
+    /**
+     * @param fieldType like {@code Ljava/lang/String;} or {@code I}.
+     * @return a java.lang.reflect.Field for a {@link Jni} to return, whose field FromReflectedField finds.
+     */
+    @SuppressWarnings("unused")
+    public DvmObject<?> newReflectedField(String fieldName, String fieldType, boolean isStatic) {
+        return new DvmField(this, fieldName, fieldType, isStatic).newReflectedField();
     }
 
     @Override
@@ -228,7 +190,68 @@ public class DvmClass extends DvmObject<Class<?>> {
         return "class " + getClassName();
     }
 
-    final Map<String, UnidbgPointer> nativesMap = new HashMap<>();
+    private final Map<String, UnidbgPointer> nativesMap = new HashMap<>();
+
+    /**
+     * Binds a native method to a function as RegisterNatives does, to call one that the library neither registers nor
+     * exports under its JNI name with callStaticJniMethod.
+     *
+     * @param args the types, like (Ljava/lang/String;)[B
+     */
+    public final void registerNative(String methodName, String args, UnidbgPointer fnPtr) {
+        nativesMap.put(methodName + args, fnPtr);
+
+        String signature = getClassName() + "->" + methodName + args;
+        registerNative(staticMethods, signature, fnPtr);
+        registerNative(methods, signature, fnPtr);
+    }
+
+    final void unregisterNatives() {
+        for (String method : nativesMap.keySet()) {
+            String signature = getClassName() + "->" + method;
+            unregisterNative(staticMethods.get(signature));
+            unregisterNative(methods.get(signature));
+        }
+        nativesMap.clear();
+    }
+
+    private void unregisterNative(Long id) {
+        if (id != null) {
+            vm.unregisterNative(id);
+        }
+    }
+
+    private void registerNative(Map<String, Long> ids, String signature, UnidbgPointer fnPtr) {
+        Long id = ids.get(signature);
+        if (id != null) {
+            vm.registerNative(id, fnPtr);
+        }
+    }
+
+    /**
+     * @return the registered or exported native function of a method, null without one.
+     */
+    private UnidbgPointer findNative(String methodName, String args) {
+        Emulator<?> emulator = vm.getEmulator();
+        UnidbgPointer fnPtr = nativesMap.get(methodName + args);
+        if (fnPtr == null) {
+            fnPtr = findExport(emulator, buildJniSymbolName(methodName));
+        }
+        if (fnPtr == null) {
+            fnPtr = findExport(emulator, buildLongJniSymbolName(methodName, args));
+        }
+        return fnPtr;
+    }
+
+    private static UnidbgPointer findExport(Emulator<?> emulator, String symbolName) {
+        for (Module module : emulator.getMemory().getLoadedModules()) {
+            Symbol symbol = module.findSymbolByName(symbolName, false);
+            if (symbol != null) {
+                return (UnidbgPointer) symbol.createPointer(emulator);
+            }
+        }
+        return null;
+    }
 
     public final UnidbgPointer findNativeFunction(Emulator<?> emulator, String method) {
         UnidbgPointer fnPtr = nativesMap.get(method);
@@ -236,35 +259,19 @@ public class DvmClass extends DvmObject<Class<?>> {
         if (fnPtr == null && index == -1) {
             index = method.length();
         }
-        StringBuilder builder = new StringBuilder();
-        builder.append("Java_");
-        mangleForJni(builder, getClassName());
-        builder.append("_");
-        mangleForJni(builder, method.substring(0, index));
-        String symbolName = builder.toString();
+        String symbolName = buildJniSymbolName(method.substring(0, index));
         if (fnPtr == null) {
-            for (Module module : emulator.getMemory().getLoadedModules()) {
-                Symbol symbol = module.findSymbolByName(symbolName, false);
-                if (symbol != null) {
-                    fnPtr = (UnidbgPointer) symbol.createPointer(emulator);
-                    break;
-                }
-            }
+            fnPtr = findExport(emulator, symbolName);
         }
-        if (fnPtr == null && index >= 0) {
-            String signature = method.substring(index);
-            String longSymbolName = buildLongJniSymbolName(method.substring(0, index), signature);
-            for (Module module : emulator.getMemory().getLoadedModules()) {
-                Symbol symbol = module.findSymbolByName(longSymbolName, false);
-                if (symbol != null) {
-                    fnPtr = (UnidbgPointer) symbol.createPointer(emulator);
-                    symbolName = longSymbolName;
-                    break;
-                }
+        if (fnPtr == null) {
+            String longSymbolName = buildLongJniSymbolName(method.substring(0, index), method.substring(index));
+            fnPtr = findExport(emulator, longSymbolName);
+            if (fnPtr != null) {
+                symbolName = longSymbolName;
             }
         }
         if (fnPtr == null) {
-            throw new IllegalArgumentException("find method failed: " + method);
+            throw new IllegalArgumentException("find method failed: " + method + ", " + getClassName() + " has registered " + new TreeSet<>(nativesMap.keySet()) + ", and no module exports " + symbolName);
         }
         if (vm.verbose) {
             System.out.printf("Find native function %s => %s%n", symbolName, fnPtr);
@@ -291,12 +298,17 @@ public class DvmClass extends DvmObject<Class<?>> {
         }
     }
 
-    private String buildLongJniSymbolName(String methodName, String signature) {
+    private String buildJniSymbolName(String methodName) {
         StringBuilder builder = new StringBuilder();
         builder.append("Java_");
         mangleForJni(builder, getClassName());
         builder.append("_");
         mangleForJni(builder, methodName);
+        return builder.toString();
+    }
+
+    private String buildLongJniSymbolName(String methodName, String signature) {
+        StringBuilder builder = new StringBuilder(buildJniSymbolName(methodName));
         builder.append("__");
         int end = signature.lastIndexOf(')');
         String args = end > 1 ? signature.substring(1, end) : "";
@@ -304,12 +316,13 @@ public class DvmClass extends DvmObject<Class<?>> {
         return builder.toString();
     }
 
+    @Override
+    final DvmClass getNativeClass() {
+        return this;
+    }
+
     public void callStaticJniMethod(Emulator<?> emulator, String method, Object...args) {
-        try {
-            callJniMethod(emulator, vm, this, this, method, args);
-        } finally {
-            vm.deleteLocalRefs();
-        }
+        callNative(emulator, method, args);
     }
 
     @SuppressWarnings("unused")
@@ -319,39 +332,30 @@ public class DvmClass extends DvmObject<Class<?>> {
 
     @SuppressWarnings("unused")
     public int callStaticJniMethodInt(Emulator<?> emulator, String method, Object...args) {
-        try {
-            return callJniMethod(emulator, vm, this, this, method, args).intValue();
-        } finally {
-            vm.deleteLocalRefs();
-        }
+        return callNative(emulator, method, args).intValue();
     }
 
     @SuppressWarnings("unused")
     public long callStaticJniMethodLong(Emulator<?> emulator, String method, Object...args) {
-        try {
-            return callJniMethod(emulator, vm, this, this, method, args).longValue();
-        } finally {
-            vm.deleteLocalRefs();
-        }
+        return callNative(emulator, method, args).longValue();
+    }
+
+    private Number callNative(Emulator<?> emulator, String method, Object[] args) {
+        return vm.localRefs.call(() -> callJniMethod(emulator, vm, this, this, method, args));
     }
 
     @SuppressWarnings("unused")
     public <T extends DvmObject<?>> T callStaticJniMethodObject(Emulator<?> emulator, String method, Object...args) {
-        try {
-            Number number = callJniMethod(emulator, vm, this, this, method, args);
-            return vm.getObject(number.intValue());
-        } finally {
-            vm.deleteLocalRefs();
-        }
+        return vm.localRefs.call(() -> vm.getObject(callJniMethod(emulator, vm, this, this, method, args).intValue()));
     }
 
     final boolean isInstance(DvmClass dvmClass) {
-        if (dvmClass == this) {
+        if (dvmClass == this || OBJECT_CLASS.equals(dvmClass.className)) {
             return true;
         }
 
         for (DvmClass dc : interfaceClasses) {
-            if (dc == dvmClass) {
+            if (dc.isInstance(dvmClass)) {
                 return true;
             }
         }
@@ -368,8 +372,17 @@ public class DvmClass extends DvmObject<Class<?>> {
         this.jni = jni;
     }
 
-    final Jni getJni() {
-        return jni;
+    /**
+     * @return the jni of this class, without one that of the vm.
+     */
+    final Jni checkJni() {
+        if (jni != null) {
+            return jni;
+        }
+        if (vm.jni == null) {
+            throw new IllegalStateException("Please vm.setJni(jni)");
+        }
+        return vm.jni;
     }
 
 }

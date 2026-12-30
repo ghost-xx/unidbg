@@ -21,10 +21,11 @@ import com.github.unidbg.file.ios.DarwinFileIO;
 import com.github.unidbg.file.ios.IOConstants;
 import com.github.unidbg.ios.file.ByteArrayFileIO;
 import com.github.unidbg.ios.file.DriverFileIO;
-import com.github.unidbg.ios.file.LocalDarwinUdpSocket;
 import com.github.unidbg.ios.file.SocketIO;
 import com.github.unidbg.ios.file.TcpSocket;
 import com.github.unidbg.ios.file.UdpSocket;
+import com.github.unidbg.ios.kevent.KEventFormat;
+import com.github.unidbg.ios.mach.MachMessage;
 import com.github.unidbg.ios.struct.attr.AttrList;
 import com.github.unidbg.ios.struct.kernel.AslServerMessageRequest;
 import com.github.unidbg.ios.struct.kernel.ClockGetTimeReply;
@@ -59,7 +60,6 @@ import com.github.unidbg.ios.struct.kernel.RLimit;
 import com.github.unidbg.ios.struct.kernel.SemaphoreCreateReply;
 import com.github.unidbg.ios.struct.kernel.SemaphoreCreateRequest;
 import com.github.unidbg.ios.struct.kernel.Stat;
-import com.github.unidbg.ios.struct.kernel.StatFS;
 import com.github.unidbg.ios.struct.kernel.TaskDyldInfoReply;
 import com.github.unidbg.ios.struct.kernel.TaskGetExceptionPortsReply;
 import com.github.unidbg.ios.struct.kernel.TaskGetExceptionPortsRequest;
@@ -78,8 +78,7 @@ import com.github.unidbg.ios.struct.kernel.VmRegionRecurse32Reply;
 import com.github.unidbg.ios.struct.kernel.VmRegionRecurse32Request;
 import com.github.unidbg.ios.struct.kernel.VmRegionReply;
 import com.github.unidbg.ios.struct.kernel.VmRegionRequest;
-import com.github.unidbg.ios.struct.kernel.VmRemapReply;
-import com.github.unidbg.ios.struct.kernel.VmRemapRequest;
+import com.github.unidbg.ios.struct.kernel.VprocMigLookupData;
 import com.github.unidbg.ios.struct.sysctl.IfMsgHeader;
 import com.github.unidbg.ios.struct.sysctl.KInfoProc32;
 import com.github.unidbg.ios.struct.sysctl.SockAddrDL;
@@ -89,7 +88,6 @@ import com.github.unidbg.memory.SvcMemory;
 import com.github.unidbg.pointer.UnidbgPointer;
 import com.github.unidbg.pointer.UnidbgStructure;
 import com.github.unidbg.thread.PopContextException;
-import com.github.unidbg.thread.RunnableTask;
 import com.github.unidbg.thread.Task;
 import com.github.unidbg.thread.ThreadContextSwitchException;
 import com.github.unidbg.unix.UnixEmulator;
@@ -103,13 +101,11 @@ import org.slf4j.LoggerFactory;
 import unicorn.ArmConst;
 import unicorn.UnicornConst;
 
-import java.net.SocketException;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.ThreadLocalRandom;
 
-import static com.github.unidbg.ios.MachO.MAP_MY_FIXED;
 import static com.github.unidbg.ios.file.SocketIO.AF_LINK;
 import static com.github.unidbg.ios.file.SocketIO.AF_ROUTE;
 
@@ -145,14 +141,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
             createBreaker(emulator).brk(pc, bkpt);
             return;
         }
-        if (intno == ARMEmulator.EXCP_UDEF) {
-            createBreaker(emulator).debug("Undefined instruction (EXCP_UDEF) at " + pc);
-            return;
-        }
-
-        if (intno != ARMEmulator.EXCP_SWI) {
-            throw new BackendException("intno=" + intno);
-        }
+        checkSyscall(emulator, backend, intno, pc);
 
         int NR = backend.reg_read(ArmConst.UC_ARM_REG_R12).intValue();
         String syscall = null;
@@ -199,6 +188,9 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
             }
 
             Cpsr.getArm(backend).setCarry(false);
+            if (syscalls.isEmpty()) {
+                addSyscalls(emulator);
+            }
             if (handleSyscall(emulator, NR)) {
                 return;
             }
@@ -241,7 +233,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, mach_reply_port());
                     return;
                 case -27:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, thread_self_trap());
+                    backend.reg_write(ArmConst.UC_ARM_REG_R0, thread_self_trap(emulator));
                     return;
                 case -28: // mach_port_name_t task_self_trap(void)
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, task_self_trap());
@@ -280,19 +272,19 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                     exit(emulator);
                     return;
                 case 4:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, write(emulator));
+                    returnResult(emulator, write(emulator));
                     return;
                 case 6:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, close(emulator));
                     return;
                 case 10:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, unlink(emulator));
+                    returnResult(emulator, unlink(emulator));
                     return;
                 case 15:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, chmod(emulator));
+                    returnResult(emulator, chmod(emulator, toPath(emulator)));
                     return;
                 case 16:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, chown(emulator));
+                    returnResult(emulator, chown(emulator, toPath(emulator)));
                     return;
                 case 20:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, getpid(emulator));
@@ -307,34 +299,31 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, 0);
                     return;
                 case 33:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, access(emulator));
+                    returnResult(emulator, access(emulator));
                     return;
                 case 34:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, chflags(emulator));
+                    returnResult(emulator, chflags(emulator, toPath(emulator)));
                     return;
                 case 37:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, kill(emulator));
-                    return;
-                case 39:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, getppid(emulator));
+                    returnResult(emulator, kill(emulator));
                     return;
                 case 46:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, sigaction(emulator));
                     return;
                 case 48:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, sigprocmask(emulator));
+                    returnResult(emulator, sigprocmask(emulator));
                     return;
                 case 52:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, sigpending(emulator));
+                    returnResult(emulator, sigpending(emulator));
                     return;
                 case 53:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, sigaltstack(emulator));
                     return;
                 case 54:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, ioctl(emulator));
+                    returnResult(emulator, ioctl(emulator));
                     return;
                 case 58:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, readlink(emulator));
+                    returnResult(emulator, readlink(emulator));
                     return;
                 case 73:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, munmap(emulator));
@@ -348,40 +337,40 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                     return;
                 case 92:
                 case 406: // fcntl_NOCANCEL
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, fcntl(emulator));
+                    returnResult(emulator, fcntl(emulator));
                     return;
                 case 95:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, fsync(emulator));
                     return;
                 case 97:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, socket(emulator));
+                    returnResult(emulator, socket(emulator));
                     return;
                 case 98:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, connect(emulator));
+                    returnResult(emulator, connect(emulator));
                     return;
                 case 116:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, gettimeofday(emulator));
                     return;
                 case 121:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, writev(emulator));
+                    returnResult(emulator, writev(emulator));
                     return;
                 case 128:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, rename(emulator));
+                    returnResult(emulator, rename(emulator));
                     return;
                 case 133:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, sendto(emulator));
+                    returnResult(emulator, sendto(emulator));
                     return;
                 case 136:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, mkdir(emulator));
+                    returnResult(emulator, mkdir(emulator));
                     return;
                 case 137:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, rmdir(emulator));
+                    returnResult(emulator, rmdir(emulator));
                     return;
                 case 194:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, getrlimit(emulator));
                     return;
                 case 197:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, mmap(emulator));
+                    returnAddress(emulator, mmap(emulator));
                     return;
                 case 199:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, lseek(emulator));
@@ -396,13 +385,13 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, open_dprotected_np(emulator));
                     return;
                 case 220:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, getattrlist(emulator));
+                    returnResult(emulator, getattrlist(emulator));
                     return;
                 case 221:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, setattrlist(emulator));
+                    returnResult(emulator, setattrlist(emulator));
                     return;
                 case 240:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, listxattr(emulator));
+                    returnResult(emulator, listxattr(emulator, toXattrPath(emulator, 3)));
                     return;
                 case 236:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, setxattr(emulator));
@@ -423,25 +412,25 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, psynch_cvbroad(emulator));
                     return;
                 case 305:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, psynch_cvwait(emulator));
+                    backend.reg_write(ArmConst.UC_ARM_REG_R0, psynch_cvwait());
                     return;
                 case 327:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, issetugid());
                     return;
                 case 328:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, pthread_kill(emulator));
+                    returnResult(emulator, pthread_kill(emulator));
                     return;
                 case 329:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, pthread_sigmask(emulator));
+                    returnResult(emulator, pthread_sigmask(emulator));
                     return;
                 case 330:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, sigwait(emulator));
+                    returnResult(emulator, sigwait(emulator));
                     return;
                 case 331:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, disable_threadsignal(emulator));
                     return;
                 case 334:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, semwait_signal(emulator));
+                    returnResult(emulator, semwait_signal(emulator));
                     return;
                 case 336:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, proc_info(emulator));
@@ -459,13 +448,13 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, getdirentries64(emulator));
                     return;
                 case 345:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, statfs64(emulator));
+                    returnResult(emulator, statfs64(emulator));
                     return;
                 case 346:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, fstatfs64(emulator));
+                    returnResult(emulator, fstatfs64(emulator));
                     return;
                 case 347:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, getfsstat64(emulator, 0));
+                    backend.reg_write(ArmConst.UC_ARM_REG_R0, getfsstat64(emulator));
                     return;
                 case 357:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, getaudit_addr(emulator));
@@ -477,7 +466,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, bsdthread_terminate(emulator));
                     return;
                 case 362:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, kqueue());
+                    returnResult(emulator, kqueue(emulator));
                     return;
                 case 366:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, bsdthread_register(emulator));
@@ -486,28 +475,30 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, _workq_open());
                     return;
                 case 368:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, _workq_kernreturn());
+                    _workq_kernreturn();
+                    backend.reg_write(ArmConst.UC_ARM_REG_R0, 0);
                     return;
                 case 369:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, kevent64(emulator));
+                    returnResult(emulator, kevent64(emulator));
                     return;
                 case 372:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, thread_selfid(emulator));
                     backend.reg_write(ArmConst.UC_ARM_REG_R1, 0);
                     return;
                 case 381:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, sandbox_ms(emulator));
+                    sandbox_ms(emulator);
+                    returnResult(emulator, 0);
                     return;
                 case 3:
                 case 396:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, read_NOCANCEL(emulator));
+                    returnResult(emulator, read_NOCANCEL(emulator));
                     return;
                 case 397:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, write_NOCANCEL(emulator));
+                    returnResult(emulator, write_NOCANCEL(emulator));
                     return;
                 case 5: // unix open
                 case 398:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, open_NOCANCEL(emulator, 0));
+                    returnResult(emulator, open_NOCANCEL(emulator));
                     return;
                 case 266:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, shm_open(emulator));
@@ -516,13 +507,10 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, close_NOCANCEL(emulator));
                     return;
                 case 423:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, semwait_signal(emulator));
+                    returnResult(emulator, semwait_signal(emulator));
                     return;
                 case 428:
                     backend.reg_write(ArmConst.UC_ARM_REG_R0, audit_session_self());
-                    return;
-                case 443:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, guarded_kqueue_np(emulator));
                     return;
                 case 0x80000000:
                     NR = backend.reg_read(ArmConst.UC_ARM_REG_R3).intValue();
@@ -562,15 +550,6 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
             log.debug("_kernelrpc_mach_port_move_member_trap task={}, member={}, after={}", task, member, after);
         }
         return 0;
-    }
-
-    private int chflags(Emulator<?> emulator) {
-        RegisterContext context = emulator.getContext();
-        Pointer path = context.getPointerArg(0);
-        int flags = context.getIntArg(1);
-        String pathname = path.getString(0);
-        log.info("chflags paht={}, flags=0x{}", pathname, Integer.toHexString(flags));
-        return -1;
     }
 
     private int open_dprotected_np(Emulator<DarwinFileIO> emulator) {
@@ -622,7 +601,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         String msg = "getattrlist path=" + pathname + ", attrList=" + attrList + ", attrBuf=" + attrBuf + ", attrBufSize=" + attrBufSize + ", options=0x" + Integer.toHexString(options);
         FileResult<DarwinFileIO> result = resolve(emulator, pathname, IOConstants.O_RDONLY);
         if (result != null && result.isSuccess()) {
-            int ret = result.io.getattrlist(attrList, attrBuf, attrBufSize);
+            int ret = result.io.getattrlist(emulator, attrList, attrBuf, attrBufSize);
             if (ret != 0) {
                 log.info("{}, ret={}", msg, ret);
             } else {
@@ -650,7 +629,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         String msg = String.format("path=%s, attrList=%s, attrBuf=%s, attrBufSize=%d, options=0x%s", pathname, attrList, attrBuf, attrBufSize, Integer.toHexString(options));
         FileResult<DarwinFileIO> result = resolve(emulator, pathname, IOConstants.O_RDONLY);
         if (result != null && result.isSuccess()) {
-            int ret = result.io.setattrlist(attrList, attrBuf, attrBufSize);
+            int ret = result.io.setattrlist(emulator, attrList, attrBuf, attrBufSize);
             if (ret != 0) {
                 log.info("{} {}, ret={}", "setattrlist", msg, ret);
             } else {
@@ -800,22 +779,6 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         return 0;
     }
 
-    private int readlink(Emulator<?> emulator) {
-        Backend emulatorBackend = emulator.getBackend();
-        Pointer pathname = UnidbgPointer.register(emulator, ArmConst.UC_ARM_REG_R0);
-        Pointer buf = UnidbgPointer.register(emulator, ArmConst.UC_ARM_REG_R1);
-        int bufSize = emulatorBackend.reg_read(ArmConst.UC_ARM_REG_R2).intValue();
-        String path = pathname.getString(0);
-        if (log.isDebugEnabled()) {
-            log.debug("readlink path={}, buf={}, bufSize={}", path, buf, bufSize);
-        }
-        if ("/var/db/timezone/localtime".equals(path)) { // 设置时区
-            path = "/var/db/timezone/zoneinfo/Asia/Shanghai";
-        }
-        buf.setString(0, path);
-        return path.length() + 1;
-    }
-
     private int psynch_mutexdrop(Emulator<?> emulator) {
         Arm32RegisterContext context = emulator.getContext();
         Pointer mutex = context.getPointerArg(0);
@@ -860,10 +823,9 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         return 0;
     }
 
-    private int _workq_kernreturn() {
+    private void _workq_kernreturn() {
         // TODO: implement
         log.info("_workq_kernreturn");
-        return 0;
     }
 
     private int kevent64(Emulator<?> emulator) {
@@ -873,9 +835,8 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         int nchanges = context.getR2Int();
         Pointer eventlist = context.getR3Pointer();
         int nevents = context.getR4Int();
-        int flags = context.getR5Int();
         Pointer timeout = context.getR6Pointer();
-        return kevent64(emulator, kq, changelist, nchanges, eventlist, nevents, flags, TimeSpec.createTimeSpec(emulator, timeout));
+        return kevent(emulator, kq, changelist, nchanges, eventlist, nevents, KEventFormat.KEVENT64, TimeSpec.createTimeSpec(emulator, timeout));
     }
 
     private int _kernelrpc_mach_port_allocate_trap(Emulator<?> emulator) {
@@ -886,7 +847,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         if (log.isDebugEnabled()) {
             log.debug("_kernelrpc_mach_port_allocate_trap task={}, right={}, name={}", task, right, name);
         }
-        name.setInt(0, STATIC_PORT);
+        name.setInt(0, ports.allocate(right));
         return 0;
     }
 
@@ -933,25 +894,17 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         return 0;
     }
 
-    private int thread_switch(Emulator<?> emulator) {
-        // TODO: implement
+    private int psynch_cvbroad(Emulator<?> emulator) {
         RegisterContext context = emulator.getContext();
-        int thread_name = context.getIntArg(0);
-        int option = context.getIntArg(1);
-        int option_time = context.getIntArg(2);
-        log.info("thread_switch thread_name={}, option={}, option_time={}", thread_name, option, option_time);
-        return 0;
+        Pointer ocond = context.getPointerArg(0);
+        if (log.isDebugEnabled()) {
+            log.debug("psynch_cvbroad ocond={}", ocond);
+        }
+        throw new ThreadContextSwitchException().setReturnValue(0);
     }
 
-    private int psynch_cvwait(Emulator<?> emulator) {
-        if (threadDispatcherEnabled) {
-            throw new ThreadContextSwitchException();
-        }
-
-        log.info("psynch_cvwait LR={}", emulator.getContext().getLRPointer());
-        emulator.attach().debug("psynch_cvwait");
-        emulator.getMemory().setErrno(UnixEmulator.EINTR);
-        return -1;
+    private int psynch_cvwait() {
+        throw new ThreadContextSwitchException();
     }
 
     private int close(Emulator<?> emulator) {
@@ -964,7 +917,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         return close(emulator, fd);
     }
 
-    private int lseek(Emulator<?> emulator) {
+    private long lseek(Emulator<?> emulator) {
         Backend backend = emulator.getBackend();
         int fd = backend.reg_read(ArmConst.UC_ARM_REG_R0).intValue();
         int r1 = backend.reg_read(ArmConst.UC_ARM_REG_R1).intValue();
@@ -979,7 +932,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
             emulator.getMemory().setErrno(UnixEmulator.EBADF);
             return -1;
         }
-        int pos = file.lseek((int) offset, whence);
+        long pos = file.lseek(offset, whence);
         if (log.isDebugEnabled()) {
             log.debug("lseek fd={}, offset={}, whence={}, pos={}", fd, offset, whence, pos);
         }
@@ -1000,23 +953,6 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         return file.ftruncate(length);
     }
 
-    private int unlink(Emulator<?> emulator) {
-        Pointer pathname = UnidbgPointer.register(emulator, ArmConst.UC_ARM_REG_R0);
-        String path = FilenameUtils.normalize(pathname.getString(0), true);
-        emulator.getFileSystem().unlink(path);
-        return 0;
-    }
-
-    private int chown(Emulator<DarwinFileIO> emulator) {
-        RegisterContext context = emulator.getContext();
-        Pointer path = context.getPointerArg(0);
-        int uid = context.getIntArg(1);
-        int gid = context.getIntArg(2);
-        String pathname = path.getString(0);
-        log.info("chown path={}, uid={}, gid={}", pathname, uid, gid);
-        return 0;
-    }
-
     private int getdirentries64(Emulator<DarwinFileIO> emulator) {
         RegisterContext context = emulator.getContext();
         int fd = context.getIntArg(0);
@@ -1035,37 +971,6 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
             buf.setSize(bufSize);
             return io.getdirentries64(buf, bufSize);
         }
-    }
-
-    protected int statfs64(Emulator<DarwinFileIO> emulator) {
-        RegisterContext context = emulator.getContext();
-        Pointer pathPointer = context.getPointerArg(0);
-        Pointer buf = context.getPointerArg(1);
-        String path = pathPointer.getString(0);
-        FileResult<DarwinFileIO> result = resolve(emulator, path, IOConstants.O_RDONLY);
-        if (log.isDebugEnabled()) {
-            log.debug("statfs64 pathPointer={}, buf={}, path={}", pathPointer, buf, path);
-        }
-        if (result != null && result.isSuccess()) {
-            return result.io.fstatfs(new StatFS(buf));
-        }
-        log.info("statfs64 pathPointer={}, buf={}, path={}", pathPointer, buf, path);
-        throw new BackendException("statfs64 path=" + path + ", buf=" + buf);
-    }
-
-    private int fstatfs64(Emulator<?> emulator) {
-        Backend backend = emulator.getBackend();
-        int fd = backend.reg_read(ArmConst.UC_ARM_REG_R0).intValue();
-        Pointer buf = UnidbgPointer.register(emulator, ArmConst.UC_ARM_REG_R1);
-        if (log.isDebugEnabled()) {
-            log.debug("fstatfs64 fd={}, buf={}", fd, buf);
-        }
-        DarwinFileIO io = fdMap.get(fd);
-        if (io != null) {
-            return io.fstatfs(new StatFS(buf));
-        }
-        emulator.getMemory().setErrno(UnixEmulator.EACCES);
-        return -1;
     }
 
     private int stat64(Emulator<DarwinFileIO> emulator) {
@@ -1207,23 +1112,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         int relative = context.getR3Int();
         long tv_sec = context.getR4Int() | (long) context.getR5Int() << 32;
         int tv_nsec = context.getR6Int();
-        RunnableTask runningTask = emulator.getThreadDispatcher().getRunningTask();
-        String msg = "semwait_signal cond_sem=" + cond_sem + ", mutex_sem=" + mutex_sem + ", timeout=" + timeout + ", relative=" + relative + ", tv_sec=" + tv_sec + ", tv_nsec=" + tv_nsec;
-        if (threadDispatcherEnabled && runningTask != null) {
-            if (log.isDebugEnabled()) {
-                log.debug(msg);
-            }
-            return semwait_signal(emulator, runningTask, cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec);
-        }
-        log.info(msg);
-        try {
-            Thread.sleep(tv_sec * 1000L + tv_nsec / 1000L, tv_nsec % 1000);
-            emulator.getMemory().setErrno(ETIMEDOUT);
-            return -1;
-        } catch (InterruptedException e) {
-            emulator.getMemory().setErrno(UnixEmulator.EINVAL);
-            return -1;
-        }
+        return semwait_signal(emulator, cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec);
     }
 
     private static final int PROC_INFO_CALL_SETCONTROL = 0x5;
@@ -1269,7 +1158,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
             info.pbsi_rgid = 0;
             info.pbsi_svgid = 0;
             info.pbsi_pgid = 0;
-            info.pbsi_ppid = pid - 1;
+            info.pbsi_ppid = LAUNCHD_PID;
             info.pack();
             if (log.isDebugEnabled()) {
                 log.debug("{}, info={}", msg, info);
@@ -1281,7 +1170,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         }
     }
 
-    private int sandbox_ms(Emulator<?> emulator) {
+    private void sandbox_ms(Emulator<?> emulator) {
         Backend backend = emulator.getBackend();
         Pointer policyName = UnidbgPointer.register(emulator, ArmConst.UC_ARM_REG_R0);
         int call = backend.reg_read(ArmConst.UC_ARM_REG_R1).intValue();
@@ -1289,7 +1178,6 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         if (log.isDebugEnabled()) {
             log.debug("sandbox_ms policyName={}, call={}, args={}", policyName.getString(0), call, args);
         }
-        return 0;
     }
 
     private int issetugid() {
@@ -1534,7 +1422,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                             bufferSize.setInt(0, 4);
                         }
                         if (buffer != null) {
-                            buffer.setInt(0, emulator.getPageAlign());
+                            buffer.setInt(0, emulator.getPageSize());
                         }
                         return 0;
                     case HW_CPU_TYPE:
@@ -1613,7 +1501,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 int rt = name.getInt(0x10);
                 if(action == AF_ROUTE && rt == NET_RT_IFLIST) {
                     try {
-                        List<DarwinUtils.NetworkIF> networkIFList = DarwinUtils.getNetworkIFs(isVerbose());
+                        List<DarwinInterface> networkIFList = getNetworkInterfaces();
                         int sizeOfSDL = UnidbgStructure.calculateSize(SockAddrDL.class);
                         int entrySize = UnidbgStructure.calculateSize(IfMsgHeader.class) + sizeOfSDL;
                         if (bufferSize != null) {
@@ -1621,25 +1509,24 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                         }
                         if (buffer != null) {
                             Pointer pointer = buffer;
-                            short index = 0;
-                            for (DarwinUtils.NetworkIF networkIF : networkIFList) {
+                            for (DarwinInterface networkIF : networkIFList) {
                                 IfMsgHeader header = new IfMsgHeader(pointer);
                                 SockAddrDL sockAddr = new SockAddrDL(pointer.share(header.size()));
                                 header.ifm_msglen = (short) entrySize;
                                 header.ifm_version = 5;
                                 header.ifm_type = RTM_IFINFO;
                                 header.ifm_addrs = 0x10;
-                                header.ifm_index = ++index;
+                                header.ifm_index = (short) networkIF.index;
                                 header.ifm_data.ifi_type = 6; // ethernet
                                 header.pack();
-                                byte[] networkInterfaceName = networkIF.networkInterface.getName().getBytes();
+                                byte[] networkInterfaceName = networkIF.name.getBytes();
                                 sockAddr.sdl_len = (byte) sizeOfSDL;
                                 sockAddr.sdl_family = AF_LINK;
-                                sockAddr.sdl_index = index;
+                                sockAddr.sdl_index = header.ifm_index;
                                 sockAddr.sdl_type = 6; // ethernet
                                 sockAddr.sdl_nlen = (byte) networkInterfaceName.length;
                                 System.arraycopy(networkInterfaceName, 0, sockAddr.sdl_data, 0, networkInterfaceName.length);
-                                byte[] macAddress = networkIF.networkInterface.getHardwareAddress();
+                                byte[] macAddress = networkIF.mac;
                                 sockAddr.sdl_alen = (byte) macAddress.length;
                                 System.arraycopy(macAddress, 0, sockAddr.sdl_data, networkInterfaceName.length, macAddress.length);
                                 sockAddr.pack();
@@ -1647,7 +1534,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                             }
                         }
                         return 0;
-                    } catch (SocketException e) {
+                    } catch (IOException e) {
                         throw new IllegalStateException(e);
                     }
                 }
@@ -1677,11 +1564,11 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         } else {
             Logger log = LoggerFactory.getLogger("com.github.unidbg.ios.malloc");
             if (log.isDebugEnabled()) {
-                log.debug("_kernelrpc_mach_vm_deallocate_trap target=" + target + ", address=0x" + Long.toHexString(address) + ", size=0x" + Long.toHexString(size) + ", lr=" + UnidbgPointer.register(emulator, ArmConst.UC_ARM_REG_LR));
+                log.debug("_kernelrpc_mach_vm_deallocate_trap target={}, address=0x{}, size=0x{}, lr={}", target, Long.toHexString(address), Long.toHexString(size), UnidbgPointer.register(emulator, ArmConst.UC_ARM_REG_LR));
             }
         }
         if (size > 0) {
-            emulator.getMemory().munmap(address, (int) size);
+            emulator.getMemory().munmap(address, size);
         }
         return 0;
     }
@@ -1747,23 +1634,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         int tag = flags >> 24;
         boolean anywhere = (flags & MachO.VM_FLAGS_ANYWHERE) != 0;
         if (!anywhere) {
-            long start = address.getInt(0) & 0xffffffffL;
-            long ret = emulator.getMemory().mmap2(start, (int) size, UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE, MAP_MY_FIXED, -1, 0);
-            if (ret == 0) {
-                if (log.isDebugEnabled()) {
-                    log.debug("_kernelrpc_mach_vm_allocate_trap fixed, address={}, size={}, flags=0x{}", address.getPointer(0), size, Integer.toHexString(flags));
-                }
-                if (tag != MachO.VM_MEMORY_REALLOC) {
-                    throw new IllegalStateException("_kernelrpc_mach_vm_allocate_trap fixed, address=" + address.getPointer(0) + ", size=" + size + ", flags=0x" + Integer.toHexString(flags) + ", tag=" + tag);
-                }
-                return -1;
-            }
-            Pointer pointer = address.getPointer(0);
-            pointer.write(0, new byte[(int) size], 0, (int) size);
-            if (log.isDebugEnabled()) {
-                log.debug("_kernelrpc_mach_vm_allocate_trap fixed, address={}, size={}, flags=0x{}, ret={}", pointer, size, Integer.toHexString(flags), ret);
-            }
-            return 0;
+            return allocateAt(emulator, address, address.getInt(0) & 0xffffffffL, size, flags, UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE);
         }
 
         Pointer value = address.getPointer(0);
@@ -1790,6 +1661,11 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
             log.debug("_kernelrpc_mach_port_deallocate_trap task={}, name={}", task, name);
         }
         return 0;
+    }
+
+    @Override
+    final int handleMessage(Emulator<?> emulator, UnidbgPointer message, MachMessage request) {
+        throw new UnsupportedOperationException("request=" + request); // mach_msg_trap answers itself
     }
 
     // https://github.com/lunixbochs/usercorn/blob/master/go/kernel/mach/ports.go
@@ -1827,12 +1703,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                     TaskGetSpecialPortReply reply = new TaskGetSpecialPortReply(request);
                     reply.unpack();
 
-                    header.msgh_bits = (header.msgh_bits & 0xff) | MACH_MSGH_BITS_COMPLEX;
-                    header.msgh_size = header.size() + reply.size();
-                    header.msgh_remote_port = header.msgh_local_port;
-                    header.msgh_local_port = 0;
-                    header.msgh_id += 100; // reply Id always equals reqId+100
-                    header.pack();
+                    header.toReply(true, reply.size());
 
                     reply.body.msgh_descriptor_count = 1;
                     reply.port.name = BOOTSTRAP_PORT; // I just chose 11 randomly here
@@ -1860,12 +1731,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                     HostInfoReply reply = new HostInfoReply(request);
                     reply.unpack();
 
-                    header.msgh_bits &= 0xff;
-                    header.msgh_size = header.size() + reply.size();
-                    header.msgh_remote_port = header.msgh_local_port;
-                    header.msgh_local_port = 0;
-                    header.msgh_id += 100; // reply Id always equals reqId+100
-                    header.pack();
+                    header.toReply(false, reply.size());
 
                     reply.NDR = args.NDR;
                     reply.retCode = 0; // success
@@ -1895,12 +1761,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
 
                 ThreadStateReply32 reply = new ThreadStateReply32(request);
                 reply.unpack();
-                header.setMsgBits(false);
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(false, reply.size());
 
                 if (args.flavor != ThreadStateRequest.ARM_THREAD_STATE) {
                     reply.retCode = 4;
@@ -1942,12 +1803,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 ThreadBasicInfoReply reply = new ThreadBasicInfoReply(request);
                 reply.unpack();
 
-                header.setMsgBits(false);
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(false, reply.size());
 
                 final int THREAD_BASIC_INFO_COUNT = 10;
                 final int POLICY_TIMESHARE = 1;
@@ -1975,12 +1831,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 ClockGetTimeReply reply = new ClockGetTimeReply(request);
                 reply.unpack();
 
-                header.setMsgBits(false);
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(false, reply.size());
 
                 long currentTimeMillis = System.currentTimeMillis();
                 long nanoTime = System.nanoTime();
@@ -2008,12 +1859,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 HostGetClockServiceReply reply = new HostGetClockServiceReply(request);
                 reply.unpack();
 
-                header.msgh_bits = (header.msgh_bits & 0xff) | MACH_MSGH_BITS_COMPLEX;
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(true, reply.size());
 
                 reply.body.msgh_descriptor_count = 1;
                 reply.clock_server.name = CLOCK_SERVER_PORT; // I just chose 13 randomly here
@@ -2038,15 +1884,10 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 SemaphoreCreateReply reply = new SemaphoreCreateReply(request);
                 reply.unpack();
 
-                header.setMsgBits(true);
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(true, reply.size());
 
                 reply.body.msgh_descriptor_count = 1;
-                reply.semaphore.name = ThreadLocalRandom.current().nextInt() & 0x7fffffff;
+                reply.semaphore.name = createSemaphore(args.value);
                 reply.semaphore.pad1 = 0;
                 reply.semaphore.pad2 = 0;
                 reply.semaphore.disposition = 17; // meaning?
@@ -2068,12 +1909,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 VmRegionRecurse32Reply reply = new VmRegionRecurse32Reply(request);
                 reply.unpack();
 
-                header.msgh_bits &= 0xff;
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(false, reply.size());
 
                 MemoryMap memoryMap = null;
                 for (MemoryMap mm : emulator.getMemory().getMemoryMap()) {
@@ -2118,12 +1954,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 TaskSetExceptionPortsReply reply = new TaskSetExceptionPortsReply(request);
                 reply.unpack();
 
-                header.setMsgBits(false);
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(false, reply.size());
 
                 reply.NDR = args.NDR;
                 reply.retCode = 0;
@@ -2146,12 +1977,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 TaskGetExceptionPortsReply reply = new TaskGetExceptionPortsReply(request);
                 reply.unpack();
 
-                header.msgh_bits = (header.msgh_bits & 0xff) | MACH_MSGH_BITS_COMPLEX;
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(true, reply.size());
 
                 args.NDR.mig_vers = 0x20;
                 reply.NDR = args.NDR;
@@ -2170,12 +1996,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 MachPortsLookupReply32 reply = new MachPortsLookupReply32(request);
                 reply.unpack();
 
-                header.msgh_bits = (header.msgh_bits & 0xff) | MACH_MSGH_BITS_COMPLEX;
-                header.msgh_size = 52;
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(true, reply.size());
 
                 reply.retCode = 1;
                 reply.outPort = (int) UnidbgPointer.nativeValue(request);
@@ -2203,12 +2024,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 VmCopyReply reply = new VmCopyReply(request);
                 reply.unpack();
 
-                header.msgh_bits &= 0xff;
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(false, reply.size());
 
                 reply.retCode = 0;
                 reply.NDR = args.NDR;
@@ -2220,50 +2036,16 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 return MACH_MSG_SUCCESS;
             }
             case 4813: // _kernelrpc_mach_vm_remap
-            {
-                VmRemapRequest args = new VmRemapRequest(request);
-                args.unpack();
-                if (log.isDebugEnabled()) {
-                    log.debug("_kernelrpc_mach_vm_remap args={}, lr={}", args, UnidbgPointer.register(emulator, ArmConst.UC_ARM_REG_LR));
-                }
-
-                if ((args.anywhere != MachO.VM_FLAGS_OVERWRITE && args.anywhere != MachO.VM_FLAGS_FIXED) ||
-                        args.mask != 0) {
-                    throw new UnsupportedOperationException("_kernelrpc_mach_vm_remap anywhere=0x" + Integer.toHexString(args.anywhere) + ", mask=0x" + Long.toHexString(args.mask));
-                }
-
-                MachOLoader loader = (MachOLoader) emulator.getMemory();
-                loader.remap(args);
-                if (args.copy != 0) {
-                    byte[] data = backend.mem_read(args.getSourceAddress(), args.size);
-                    loader.pointer(args.target_address).write(data);
-                }
-
-                VmRemapReply reply = new VmRemapReply(request);
-                reply.unpack();
-
-                header.msgh_bits &= 0xff;
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
-
-                reply.body.msgh_descriptor_count = 1;
-                reply.retCode = 0;
-                reply.target_address1 = (int) args.target_address;
-                reply.target_address2 = (int) (args.target_address >> 32);
-                reply.cur_protection = args.inheritance;
-                reply.max_protection = args.inheritance;
-                reply.pack();
-
-                if (log.isDebugEnabled()) {
-                    log.debug("_kernelrpc_mach_vm_remap reply={}, header={}", reply, header);
-                }
-                return MACH_MSG_SUCCESS;
-            }
+                return vm_remap(emulator, request, header);
             case 404: { // vproc_mig_look_up2
-                return vproc_mig_look_up2(request, header);
+                int result = vproc_mig_look_up2(emulator, request, header);
+                if (result == MACH_MSG_SUCCESS && (header.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0) { // it has the port
+                    VprocMigLookupData data = new VprocMigLookupData(request.share(header.msgh_size - header.size()));
+                    data.size = 0x20;
+                    Arrays.fill(data.au_tok.val, 0);
+                    data.pack();
+                }
+                return result;
             }
             case 78945669: { // notify_server_register_plain
                 NotifyServerRegisterPlainRequest args = new NotifyServerRegisterPlainRequest(request);
@@ -2276,12 +2058,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 NotifyServerRegisterPlainReply reply = new NotifyServerRegisterPlainReply(request);
                 reply.unpack();
 
-                header.msgh_bits &= 0xff;
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(false, reply.size());
 
                 reply.body.msgh_descriptor_count = 1;
                 reply.ret = 0;
@@ -2305,12 +2082,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 NotifyServerGetStateReply reply = new NotifyServerGetStateReply(request);
                 reply.unpack();
 
-                header.msgh_bits &= 0xff;
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(false, reply.size());
 
                 reply.body.msgh_descriptor_count = 1;
                 reply.ret = 0;
@@ -2335,12 +2107,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 NotifyServerCancelReply reply = new NotifyServerCancelReply(request);
                 reply.unpack();
 
-                header.msgh_bits &= 0xff;
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(false, reply.size());
 
                 reply.body.msgh_descriptor_count = 1;
                 reply.ret = 0;
@@ -2364,12 +2131,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 NotifyServerRegisterCheckReply reply = new NotifyServerRegisterCheckReply(request);
                 reply.unpack();
 
-                header.msgh_bits &= 0xff;
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(false, reply.size());
 
                 reply.body.msgh_descriptor_count = 1;
                 reply.ret = 0;
@@ -2404,12 +2166,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 NotifyServerRegisterMachPortReply reply = new NotifyServerRegisterMachPortReply(request);
                 reply.unpack();
 
-                header.msgh_bits &= 0xff;
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(false, reply.size());
 
                 reply.body.msgh_descriptor_count = 1;
                 reply.ret = 0;
@@ -2427,12 +2184,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 MachPortReply reply = new MachPortReply(request);
                 reply.unpack();
 
-                header.setMsgBits(true);
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(true, reply.size());
 
                 reply.body.msgh_descriptor_count = 1;
                 reply.port.name = STATIC_PORT;
@@ -2457,12 +2209,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 MachPortReply reply = new MachPortReply(request);
                 reply.unpack();
 
-                header.setMsgBits(true);
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(true, reply.size());
 
                 reply.body.msgh_descriptor_count = 1;
                 reply.port.name = STATIC_PORT;
@@ -2487,12 +2234,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 MachPortSetAttributesReply reply = new MachPortSetAttributesReply(request);
                 reply.unpack();
 
-                header.setMsgBits(false);
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(false, reply.size());
 
                 reply.retCode = 0;
                 reply.pack();
@@ -2516,12 +2258,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 VmRegionReply reply = new VmRegionReply(request);
                 reply.unpack();
 
-                header.setMsgBits(true);
-                header.msgh_size = header.size() + reply.size() - 4;
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(true, reply.size() - 4);
 
                 MemoryMap memoryRegion = null;
                 for (MemoryMap memoryMap : emulator.getMemory().getMemoryMap()) {
@@ -2577,12 +2314,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                     TaskDyldInfoReply reply = new TaskDyldInfoReply(request);
                     reply.unpack();
 
-                    header.setMsgBits(false);
-                    header.msgh_size = header.size() + reply.size();
-                    header.msgh_remote_port = header.msgh_local_port;
-                    header.msgh_local_port = 0;
-                    header.msgh_id += 100; // reply Id always equals reqId+100
-                    header.pack();
+                    header.toReply(false, reply.size());
 
                     reply.retCode = 0;
                     reply.task_info_outCnt = UnidbgStructure.calculateSize(TaskDyldInfo.class) / 4;
@@ -2606,12 +2338,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
                 HostRequestNotificationReply reply = new HostRequestNotificationReply(request);
                 reply.unpack();
 
-                header.setMsgBits(false);
-                header.msgh_size = header.size() + reply.size();
-                header.msgh_remote_port = header.msgh_local_port;
-                header.msgh_local_port = 0;
-                header.msgh_id += 100; // reply Id always equals reqId+100
-                header.pack();
+                header.toReply(false, reply.size());
 
                 reply.retCode = 0;
                 reply.pack();
@@ -2646,11 +2373,6 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
     private int host_self_trap() {
         log.debug("host_self_trap");
         return 2;
-    }
-
-    private int thread_self_trap() {
-        log.debug("thread_self_trap");
-        return 3;
     }
 
     private int mach_reply_port() {
@@ -2713,21 +2435,6 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         return count;
     }
 
-    private int rename(Emulator<?> emulator) {
-        Arm32RegisterContext context = emulator.getContext();
-        Pointer oldpath = context.getR0Pointer();
-        Pointer newpath = context.getR1Pointer();
-        String oldPath = oldpath.getString(0);
-        String newPath = newpath.getString(0);
-        int ret = emulator.getFileSystem().rename(oldPath, newPath);
-        if (ret != 0) {
-            log.info("rename oldPath={}, newPath={}", oldPath, newPath);
-        } else {
-            log.debug("rename oldPath={}, newPath={}", oldPath, newPath);
-        }
-        return 0;
-    }
-
     private int mach_absolute_time(Emulator<?> emulator) {
         long nanoTime = System.nanoTime();
         if (log.isDebugEnabled()) {
@@ -2771,46 +2478,11 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         return -1;
     }
 
-    private int getppid(Emulator<?> emulator) {
-        if (log.isDebugEnabled()) {
-            log.debug("getppid");
-        }
-        return emulator.getPid();
-    }
 
     private int getpid(Emulator<?> emulator) {
         int pid = emulator.getPid();
         log.debug("getpid pid={}", pid);
         return pid;
-    }
-
-    private int mkdir(Emulator<?> emulator) {
-        RegisterContext context = emulator.getContext();
-        Pointer pathname = context.getPointerArg(0);
-        int mode = context.getIntArg(1);
-        String path = pathname.getString(0);
-        if (emulator.getFileSystem().mkdir(path, mode)) {
-            if (log.isDebugEnabled()) {
-                log.debug("mkdir pathname={}, mode={}", path, mode);
-            }
-            return 0;
-        } else {
-            log.info("mkdir pathname={}, mode={}", path, mode);
-            emulator.getMemory().setErrno(UnixEmulator.EACCES);
-            return -1;
-        }
-    }
-
-    private int rmdir(Emulator<?> emulator) {
-        RegisterContext context = emulator.getContext();
-        Pointer pathname = context.getPointerArg(0);
-        String path = pathname.getString(0);
-
-        emulator.getFileSystem().rmdir(path);
-        if (log.isDebugEnabled()) {
-            log.debug("rmdir pathname={}", path);
-        }
-        return 0;
     }
 
     private int sendto(Emulator<?> emulator) {
@@ -2880,7 +2552,7 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         }
 
         boolean warning = length >= 0x10000000;
-        long base = emulator.getMemory().mmap2(addr == null ? 0 : addr.peer, length, prot, flags, fd, (int) offset);
+        long base = emulator.getMemory().mmap2(addr == null ? 0 : addr.peer, length, prot, flags, fd, offset);
         String msg = "mmap addr=" + addr + ", length=" + length + ", prot=0x" + Integer.toHexString(prot) + ", flags=0x" + Integer.toHexString(flags) + ", fd=" + fd + ", offset=" + offset + ", tag=" + tag;
         if (log.isDebugEnabled() || warning) {
             if (warning) {
@@ -2891,13 +2563,13 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         } else {
             Logger log = LoggerFactory.getLogger("com.github.unidbg.ios.malloc");
             if (log.isDebugEnabled()) {
-                log.debug(msg + ", base=0x" + Long.toHexString(base));
+                log.debug("{}, base=0x{}", msg, Long.toHexString(base));
             }
         }
         return (int) base;
     }
 
-    private int socket(Emulator<?> emulator) {
+    private int socket(Emulator<DarwinFileIO> emulator) {
         Backend backend = emulator.getBackend();
         int domain = backend.reg_read(ArmConst.UC_ARM_REG_R0).intValue();
         int type = backend.reg_read(ArmConst.UC_ARM_REG_R1).intValue() & 0x7ffff;
@@ -2906,6 +2578,9 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
             log.debug("socket domain={}, type={}, protocol={}", domain, type, protocol);
         }
 
+        if (domain == SocketIO.AF_LOCAL) {
+            return localSocket(emulator, type, protocol);
+        }
         if (protocol == SocketIO.IPPROTO_ICMP) {
             throw new UnsupportedOperationException();
         }
@@ -2914,14 +2589,6 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         switch (domain) {
             case SocketIO.AF_UNSPEC:
                 throw new UnsupportedOperationException();
-            case SocketIO.AF_LOCAL:
-                if (type == SocketIO.SOCK_DGRAM) {
-                    fd = getMinFd();
-                    fdMap.put(fd, new LocalDarwinUdpSocket(emulator));
-                    return fd;
-                }
-                emulator.getMemory().setErrno(UnixEmulator.EACCES);
-                return -1;
             case SocketIO.AF_INET:
             case SocketIO.AF_INET6:
                 switch (type) {
@@ -2964,10 +2631,11 @@ public class ARM32SyscallHandler extends DarwinSyscallHandler {
         long address = backend.reg_read(ArmConst.UC_ARM_REG_R0).intValue() & 0xffffffffL;
         long length = backend.reg_read(ArmConst.UC_ARM_REG_R1).intValue();
         int prot = backend.reg_read(ArmConst.UC_ARM_REG_R2).intValue();
-        long alignedAddress = address / ARMEmulator.PAGE_ALIGN * ARMEmulator.PAGE_ALIGN; // >> 12 << 12;
+        long pageSize = emulator.getPageSize();
+        long alignedAddress = address / pageSize * pageSize;
         long offset = address - alignedAddress;
 
-        long alignedLength = ARM.alignSize(length + offset, emulator.getPageAlign());
+        long alignedLength = ARM.alignSize(length + offset, pageSize);
         if (log.isDebugEnabled()) {
             log.debug("mprotect address=0x{}, alignedAddress=0x{}, offset={}, length={}, alignedLength={}, prot=0x{}", Long.toHexString(address), Long.toHexString(alignedAddress), offset, length, alignedLength, Integer.toHexString(prot));
         }

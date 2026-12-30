@@ -37,9 +37,12 @@ ARG DYNARMIC_COMMIT=unknown
 RUN git clone --recursive --depth 1 https://github.com/zhkl0228/yuzu-dynarmic /build/dynarmic
 
 WORKDIR /build/dynarmic
+# Hidden, as GCC does not inline a function of position independent code that another library may replace
 RUN mkdir build && cd build && \
     cmake3 .. -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+              -DCMAKE_CXX_VISIBILITY_PRESET=hidden \
+              -DCMAKE_VISIBILITY_INLINES_HIDDEN=ON \
               -DDYNARMIC_TESTS=OFF \
               -DDYNARMIC_WARNINGS_AS_ERRORS=OFF \
               -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON \
@@ -48,9 +51,9 @@ RUN mkdir build && cd build && \
 
 WORKDIR /build/jni
 COPY dynarmic.cpp arm_dynarmic_cp15.cpp \
-     dynarmic.h arm_dynarmic_cp15.h khash.h \
+     dynarmic.h arm_dynarmic_cp15.h \
      com_github_unidbg_arm_backend_dynarmic_Dynarmic.h \
-     CMakeLists.txt ./
+     CMakeLists.txt exports.map ./
 
 RUN mkdir build && cd build && \
     cmake3 .. -DDYNARMIC_HOME=/build/dynarmic && \

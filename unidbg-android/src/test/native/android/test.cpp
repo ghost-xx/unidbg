@@ -33,6 +33,7 @@ typedef struct thread_context {
 
 static void *start_routine(void *arg) {
   t_thread_context ctx = (t_thread_context) arg;
+  pthread_mutex_lock(&ctx->threadLock);
   ctx->status = 1;
   pthread_cond_broadcast(&ctx->threadCond);
   printf("test_pthread start_routine ctx=%p\n", ctx);
@@ -43,6 +44,7 @@ static void *start_routine(void *arg) {
   printf("test_pthread start_routine arg=%p, ret=%p\n", arg, ret);
   ctx->status = 3;
   pthread_cond_broadcast(&ctx->threadCond);
+  pthread_mutex_unlock(&ctx->threadLock);
   return ret;
 }
 
@@ -59,6 +61,7 @@ static void test_pthread() {
   int ret = pthread_create(&thread, &threadAttr, start_routine, arg);
   pthread_attr_destroy(&threadAttr);
 
+  pthread_mutex_lock(&context.threadLock);
   while (context.status != 1) {
     pthread_cond_wait(&context.threadCond, &context.threadLock);
   }
@@ -69,6 +72,7 @@ static void test_pthread() {
   while (context.status != 3) {
     pthread_cond_wait(&context.threadCond, &context.threadLock);
   }
+  pthread_mutex_unlock(&context.threadLock);
 
   pthread_cond_destroy(&context.threadCond);
   pthread_mutex_destroy(&context.threadLock);
@@ -117,7 +121,6 @@ static void test_sigwait() {
 
 static void test_netlink() {
   static __u32 seq = 0;
-  struct rtattr *rta;
   int fd = socket(AF_NETLINK, SOCK_DGRAM, NETLINK_ROUTE);
   if(fd == -1) {
     printf("test_netlink code=%d, msg=%s\n", errno, strerror(errno));
@@ -135,13 +138,6 @@ static void test_netlink() {
   req.n.nlmsg_pid = 0;
   req.n.nlmsg_seq = seq;
   req.r.ifa_family = AF_UNSPEC;
-
-  /* Fill up all the attributes for the rtnetlink header. The code is pretty easy
-         to understand. The lenght is very important. We use 16 to signify the ipv6
-         address. If the user chooses to use AF_INET (ipv4) the length has to be
-         RTA_LENGTH(4) */
-  rta = (struct rtattr *)(((char *)&req) + NLMSG_ALIGN(req.n.nlmsg_len));
-  rta->rta_len = RTA_LENGTH(4);
 
   char buf[16384];
   hex(buf, &req, sizeof(req));
@@ -184,6 +180,11 @@ static void test_netlink() {
 
           if (!NLMSG_OK(nlmp, status)) {
               printf("test_netlink NLMSG not OK\n");
+              return;
+          }
+
+          if (nlmp->nlmsg_type == NLMSG_DONE) {
+              close(fd);
               return;
           }
 

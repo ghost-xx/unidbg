@@ -2,13 +2,13 @@ package com.github.unidbg.linux.file;
 
 import com.github.unidbg.Emulator;
 import com.github.unidbg.arm.backend.Backend;
-import com.github.unidbg.file.FileIO;
 import com.github.unidbg.file.linux.AndroidFileIO;
 import com.github.unidbg.file.linux.BaseAndroidFileIO;
+import com.github.unidbg.file.linux.StatStructure;
+import com.github.unidbg.unix.IO;
 import com.sun.jna.Pointer;
 
 import java.io.IOException;
-import java.util.Arrays;
 
 public class Stdin extends BaseAndroidFileIO implements AndroidFileIO {
 
@@ -33,10 +33,10 @@ public class Stdin extends BaseAndroidFileIO implements AndroidFileIO {
             byte[] data = new byte[count];
             int read = System.in.read(data, 0, count);
             if (read <= 0) {
-                return read;
+                return 0; // the end
             }
 
-            buffer.write(0, Arrays.copyOf(data, read), 0, read);
+            buffer.write(0, data, 0, read);
             return read;
         } catch (IOException e) {
             throw new IllegalStateException(e);
@@ -44,16 +44,27 @@ public class Stdin extends BaseAndroidFileIO implements AndroidFileIO {
     }
 
     @Override
-    public int fstat(Emulator<?> emulator, com.github.unidbg.file.linux.StatStructure stat) {
-        stat.st_mode = 0x0;
-        stat.st_size = 0;
+    public int fstat(Emulator<?> emulator, StatStructure stat) {
+        return fstat(stat);
+    }
+
+    static final String TERMINAL = "/dev/pts/0";
+
+    /**
+     * What stdin, stdout and stderr are.
+     */
+    static int fstat(StatStructure stat) {
+        stat.st_mode = IO.S_IFCHR | 0620;
+        stat.st_nlink = 1;
+        stat.st_rdev = 0x8800;
+        stat.st_blksize = 0x400;
         stat.pack();
         return 0;
     }
 
     @Override
-    public FileIO dup2() {
-        return this;
+    public String getPath() {
+        return TERMINAL;
     }
 
     @Override

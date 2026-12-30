@@ -1,0 +1,42 @@
+# The unit tests that test.sh runs, also those of the workflow for Windows. They are named one by one, as many classes called Test
+# are samples, or need a device, a debugger or another host.
+
+# com.github.unidbg.file
+OpenFileTest
+
+# com.github.unidbg.firmware
+ZipArchiveTest
+
+# com.github.unidbg.arm
+CallingThreadTest CodeHooksTest CounterTest FailureTest GuestBreakTest IdRegisterTest MemoryHookPcTest MemoryHookTest MemoryMapTest
+FloatingPointTest OptionalInstructionsTest PatchedCodeTest SingleStepTest
+
+# com.github.unidbg.arm.backend
+Stage1PageTablesTest
+
+# com.github.unidbg.linux
+Android16Test BlockingIoTest CpuFeaturesTest DlfcnTest DnsTest DynamicLibrariesTest EventFilesTest FaultsTest FifosTest
+FileCallsTest FileEventsTest FileLocksTest FileSystemTest FilesTest FutexTest LinkerTest LinksTest LocalSocketsTest MadviseTest MemoryFileTest MmapAddressTest
+NamespacesTest NetworkInterfaceTest NetworkTest OverlappingSegmentsTest PreemptionTest ProcessCallsTest ProcessesTest ProcessFilesTest ProcessMapsTest
+ProgramsTest RegisterSymbolTest RelocationsTest SeccompTest SharedMappingTest SignalsTest SocketsTest StreamIoTest SystemPropertyTest TcpResetTest
+ThreadLocalsTest ThreadStacksTest ThreadTracingTest TimersTest UdpTest
+
+# com.github.unidbg.linux.android
+AndroidAppTest FridaTest
+
+# com.github.unidbg.linux.android.dvm
+ApkManifestTest ApkResourcesTest AppFilesTest BuiltInJniTest DirectByteBufferTest InstalledAppTest JavaApiTest JniFunctionsTest
+JniIdTest JniLocalRefTest JniNestedCallTest JniStringTest JniThreadsTest ReleasedCopiesTest SplitApkTest
+
+# com.github.unidbg.art
+ArtAppTest ContextTest FridaTest LsposedModuleTest SystemConfigurationTest SystemImageTest XposedModuleTest
+
+# com.github.unidbg.ios
+AppImageTest BinaryPlist16Test BinaryPropertiesTest CommonCryptoTest ConfigurationTest ConnectionTest CoreMediaTest CppLibraryOlderTest
+CppLibraryTest DarwinAppTest DarwinFaultsTest DarwinFileSystemTest DarwinLinksTest DarwinProcessesTest DarwinSignalsTest DarwinStatTest
+DerEntitlementsTest DlopenTest FifosTest FileEventTest FileLocksTest FileManagerTest FileTypesTest FirmwareImageTest FirmwareTest FixupsTest FridaTest GCDTest GoTest
+GraphicsTest HostSystemTest IOKitTest InitOrderTest KQueueIoTest LanguagesTest LocalSocketTest LogsTest MachPortTest MappedFilesTest MemoryRegionsTest
+MessageHookTest MobileGestaltTest NSBlockTest NameServiceTest NetworkCallsTest NewerFoundationTest NewerFunctionsTest NewerSecurityTest
+NewerSwiftTest NewerSystemTest ObjcClassesTest ProgramArgumentsTest PthreadJoinTest PthreadLocksTest ReachabilityTest
+RunLoopTest SQLiteTest SecureTransportTest SecurityTest SimpleFileIOTest SlideInfoTest SocketIoTest SocketMessageTest SwiftFunctionsTest
+SysctlTest SystemCallsTest TaskInfoTest TcpResetTest ThreadStacksTest UnfairLocksTest UrlsTest

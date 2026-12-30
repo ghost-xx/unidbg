@@ -8,23 +8,22 @@ import com.sun.jna.Pointer;
 import unicorn.Arm64Const;
 import unicorn.ArmConst;
 
+/**
+ * Waits until the time is up, or a signal ends the wait.
+ */
 public class NanoSleepWaiter extends AndroidWaiter {
 
     private final Emulator<?> emulator;
     private final Pointer rem;
-    private final long waitMillis;
-    private final long startWaitTimeInMillis;
+    private final long endNanos; // of System.nanoTime
 
-    public NanoSleepWaiter(Emulator<?> emulator, Pointer rem, TimeSpec timeSpec) {
+    /**
+     * @param rem gets the time that is left when a signal comes, null for none
+     */
+    public NanoSleepWaiter(Emulator<?> emulator, Pointer rem, long waitNanos) {
         this.emulator = emulator;
         this.rem = rem;
-
-        this.waitMillis = timeSpec.toMillis();
-        this.startWaitTimeInMillis = System.currentTimeMillis();
-
-        if (this.waitMillis <= 0) {
-            throw new IllegalStateException();
-        }
+        this.endNanos = System.nanoTime() + waitNanos;
     }
 
     private boolean onSignal;
@@ -33,30 +32,32 @@ public class NanoSleepWaiter extends AndroidWaiter {
     public void onSignal(SignalTask task) {
         super.onSignal(task);
 
+        if (onSignal) {
+            return;
+        }
         onSignal = true;
 
         if (rem != null) {
             TimeSpec timeSpec = TimeSpec.createTimeSpec(emulator, rem);
-            long elapsed = System.currentTimeMillis() - startWaitTimeInMillis;
-            timeSpec.setMillis(waitMillis - elapsed);
+            timeSpec.setNanos(Math.max(endNanos - System.nanoTime(), 0));
+            timeSpec.pack();
         }
     }
 
     @Override
     public void onContinueRun(Emulator<?> emulator) {
         super.onContinueRun(emulator);
+        emulator.getBackend().reg_write(emulator.is32Bit() ? ArmConst.UC_ARM_REG_R0 : Arm64Const.UC_ARM64_REG_X0, onSignal ? -UnixEmulator.EINTR : 0);
+    }
 
-        if (onSignal) {
-            emulator.getBackend().reg_write(emulator.is32Bit() ? ArmConst.UC_ARM_REG_R0 : Arm64Const.UC_ARM64_REG_X0, -UnixEmulator.EINTR);
-        }
+    @Override
+    public boolean mayDispatch() {
+        return canDispatch();
     }
 
     @Override
     public boolean canDispatch() {
-        if (onSignal) {
-            return true;
-        }
-        if (System.currentTimeMillis() - startWaitTimeInMillis >= waitMillis) {
+        if (onSignal || System.nanoTime() - endNanos >= 0) {
             return true;
         }
         Thread.yield();

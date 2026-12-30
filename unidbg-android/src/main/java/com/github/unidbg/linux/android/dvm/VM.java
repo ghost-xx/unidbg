@@ -8,6 +8,7 @@ import com.sun.jna.Pointer;
 import net.dongliu.apk.parser.bean.CertificateMeta;
 
 import java.io.File;
+import java.util.List;
 
 @SuppressWarnings("unused")
 public interface VM {
@@ -16,6 +17,8 @@ public interface VM {
     int JNI_TRUE = 1;
     int JNI_OK = 0;
     int JNI_ERR = -1; /* unknown error */
+    int JNI_EDETACHED = -2; /* thread detached from the VM */
+    int JNI_EVERSION = -3; /* JNI version error */
     int JNI_NULL = 0;
     int JNI_COMMIT = 1;
     int JNI_ABORT = 2;
@@ -26,9 +29,9 @@ public interface VM {
     int JNI_VERSION_1_6 = 0x00010006;
     int JNI_VERSION_1_8 = 0x00010008;
 
-    int JNIInvalidRefType = 0; // 无效引用
-    int JNILocalRefType = 1; // 本地引用
-    int JNIGlobalRefType = 2;  //全局引用
+    int JNIInvalidRefType = 0;
+    int JNILocalRefType = 1;
+    int JNIGlobalRefType = 2;
     int JNIWeakGlobalRefType = 3;
 
     Pointer getJavaVM();
@@ -36,15 +39,18 @@ public interface VM {
     Pointer getJNIEnv();
 
     /**
-     * @param interfaceClasses 如果不为空的话，第一个为superClass，其它的为interfaces
+     * @param className the name of the class, like com/test/Test or com.test.Test
+     * @param interfaceClasses the super class followed by the interfaces, none when they are not known. A class that exists
+     *                         already without them gets them.
      */
     DvmClass resolveClass(String className, DvmClass... interfaceClasses);
 
-    void setHashFunction(HashFunction hashFunction);
-
     DvmClass findClass(String className);
 
-    <T extends DvmObject<?>> T getObject(int hash);
+    /**
+     * @param ref the jobject.
+     */
+    <T extends DvmObject<?>> T getObject(int ref);
 
     /**
      * Use vm.setDvmClassFactory(new ProxyClassFactory()) instead
@@ -59,35 +65,47 @@ public interface VM {
 
     LibraryFile findLibrary(String soName);
 
+    /**
+     * @return where the guest finds the APKs of the app, that of the app itself first. There are none without a package name
+     */
+    List<String> getApkPaths();
+
+    /**
+     * @return where the guest finds the libraries of the app
+     */
+    String getLibraryDirectory();
+
+    /**
+     * Installs another app, such as one that the app loads code of.
+     */
+    InstalledApp install(File apkFile);
+
     int addLocalObject(DvmObject<?> object);
     int addGlobalObject(DvmObject<?> object);
 
     void callJNI_OnLoad(Emulator<?> emulator, Module module);
 
     /**
-     * 设置apkFile以后，可调用该值获取apk对应的packageName
+     * @return the package name of the APK, null without one.
      */
     String getPackageName();
     String getVersionName();
     long getVersionCode();
 
     /**
-     * 设置apkFile以后，可调用该方法获取资源文件
-     * @return 可返回null
+     * @return an asset of the APK, null when it has none of this name.
      */
     byte[] openAsset(String fileName);
 
     /**
-     * 设置apkFile以后，可调用该方法获取压缩包内容
-     * @return 可返回null
+     * @return an entry of the APK, null when it has none at this path.
      */
     byte[] unzip(String path);
 
     void setAssetResolver(AssetResolver assetResolver);
 
     /**
-     * 设置apkFile以后，可调用该方法获取AndroidManifest.xml
-     * @return 可返回null
+     * @return the AndroidManifest.xml of the APK as text, null without an APK.
      */
     String getManifestXml();
 

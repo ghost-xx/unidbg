@@ -1,6 +1,7 @@
 package com.github.unidbg.spi;
 
 import com.github.unidbg.Emulator;
+import com.github.unidbg.arm.backend.GuestFaultException;
 import com.github.unidbg.arm.backend.InterruptHook;
 import com.github.unidbg.debugger.Breaker;
 import com.github.unidbg.file.FileIO;
@@ -20,7 +21,7 @@ public interface SyscallHandler<T extends NewFileIO> extends InterruptHook, Seri
     int DARWIN_SWI_SYSCALL = 0x80;
 
     /**
-     * 后面添加的优先级高
+     * Of several resolvers the one added last is asked first.
      */
     void addIOResolver(IOResolver<T> resolver);
 
@@ -32,9 +33,29 @@ public interface SyscallHandler<T extends NewFileIO> extends InterruptHook, Seri
 
     void setBreaker(Breaker breaker);
 
-    void setEnableThreadDispatcher(boolean threadDispatcherEnabled);
-
     MainTask createSignalHandlerTask(Emulator<?> emulator, int sig);
+
+    /**
+     * @return whether the guest has a handler for the signal that the kernel sends its thread for the fault, which then runs
+     * before the thread goes on
+     */
+    default boolean raiseFault(Emulator<?> emulator, GuestFaultException fault) {
+        return false;
+    }
+
+    /**
+     * The thread dispatcher calls it again and again, each time before it looks which threads can run.
+     */
+    default void onDispatch(Emulator<?> emulator) {
+    }
+
+    /**
+     * @return how long until a timer sends a signal, in nanoseconds, for {@link #onDispatch(Emulator)} to be called then:
+     * Long.MAX_VALUE for one that has yet to go on, negative when there is none.
+     */
+    default long getNextSignalNanos() {
+        return -1;
+    }
 
     FileIO getFileIO(int fd);
 

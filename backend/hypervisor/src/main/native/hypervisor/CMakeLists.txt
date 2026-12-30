@@ -10,6 +10,7 @@ if (JNI_FOUND)
 endif()
 
 project(${PROJECT_LIB_NAME})
+enable_language(ASM)
 
 # generate libhypervisor.dylib
 include_directories(${PROJECT_LIB_NAME}
@@ -18,8 +19,8 @@ include_directories(${PROJECT_LIB_NAME}
 )
 add_library(${PROJECT_LIB_NAME} MODULE
     hypervisor.mm
+    stepring.S
     hypervisor.h
-    khash.h
     vcpu.h
     com_github_unidbg_arm_backend_hypervisor_Hypervisor.h
 )

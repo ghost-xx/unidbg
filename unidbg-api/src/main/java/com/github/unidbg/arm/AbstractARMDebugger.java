@@ -8,6 +8,7 @@ import com.alibaba.fastjson.JSONObject;
 import com.github.unidbg.*;
 import com.github.unidbg.arm.backend.*;
 import com.github.unidbg.debugger.*;
+import com.github.unidbg.mcp.DebuggerLoop;
 import com.github.unidbg.mcp.McpServer;
 import com.github.unidbg.memory.MemRegion;
 import com.github.unidbg.memory.Memory;
@@ -24,6 +25,7 @@ import com.sun.jna.Pointer;
 import keystone.Keystone;
 import keystone.KeystoneEncoded;
 import keystone.exceptions.AssembleFailedKeystoneException;
+import org.apache.commons.codec.DecoderException;
 import org.apache.commons.codec.binary.Hex;
 import org.apache.commons.io.FilenameUtils;
 import org.apache.commons.io.IOUtils;
@@ -40,6 +42,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.text.SimpleDateFormat;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -56,7 +59,7 @@ public abstract class AbstractARMDebugger implements Debugger {
 
     protected final Emulator<?> emulator;
     protected McpServer mcpServer;
-    protected volatile boolean scannerNeedsRefresh;
+    private final ConsoleReader console = new ConsoleReader();
 
     protected AbstractARMDebugger(Emulator<?> emulator) {
         this.emulator = emulator;
@@ -145,6 +148,15 @@ public abstract class AbstractARMDebugger implements Debugger {
 
     protected abstract void showWriteHelp();
 
+    /**
+     * Writes memory that may hold code: a backend that translates code would go on running what it translated before.
+     */
+    protected final void writeCode(long address, byte[] data) {
+        Backend backend = emulator.getBackend();
+        backend.mem_write(address, data);
+        backend.removeJitCodeCache(address, address + data.length);
+    }
+
     final boolean handleWriteCommand(Backend backend, String line) {
         if (!line.startsWith("w") || "where".equals(line)) {
             return false;
@@ -154,6 +166,9 @@ public abstract class AbstractARMDebugger implements Debugger {
         if (tokens.length < 2) {
             showWriteHelp();
             return true;
+        }
+        if (line.startsWith("wx0x")) { // Its value is bytes, not a number: see handleCommon
+            return false;
         }
         long value;
         try {
@@ -180,15 +195,18 @@ public abstract class AbstractARMDebugger implements Debugger {
             long addr = Long.parseLong(hex, 16);
             Pointer pointer = UnidbgPointer.pointer(emulator, addr);
             if (pointer != null) {
+                int size;
                 if (command.startsWith("wb")) {
-                    pointer.setByte(0, (byte) value);
+                    size = 1;
                 } else if (command.startsWith("ws")) {
-                    pointer.setShort(0, (short) value);
+                    size = 2;
                 } else if (command.startsWith("wi")) {
-                    pointer.setInt(0, (int) value);
-                } else if (command.startsWith("wl")) {
-                    pointer.setLong(0, value);
+                    size = 4;
+                } else {
+                    size = 8;
                 }
+                byte[] data = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array();
+                writeCode(addr, Arrays.copyOf(data, size));
                 dumpMemory(pointer, 16, pointer.toString(), null);
             } else {
                 System.out.println(addr + " is null");
@@ -283,21 +301,36 @@ public abstract class AbstractARMDebugger implements Debugger {
         }
         try {
             if (listener == null || listener.canDebug(emulator, new CodeHistory(address, size, ARM.isThumb(backend)))) {
-                notifyBreakpointHit(address);
-                cancelTrace();
-                debugging = true;
-                if (mcpServer != null) mcpServer.setDebugIdle(true);
-                loop(emulator, address, size, null);
+                pause(address, size, null);
             }
         } catch (Exception e) {
             log.warn("process loop failed", e);
+        }
+    }
+
+    /**
+     * Pauses in the code at the address: ends the traces, which last until a stop, and tells the MCP clients before
+     * reading commands.
+     */
+    private void pause(long address, int size, String reason) throws Exception {
+        cancelTrace();
+        if (mcpServer != null) { // Takes commands before the clients learn of the pause, which they then send
+            mcpServer.loopEntered();
+        }
+        notifyBreakpointHit(address, reason);
+        boolean wasDebugging = debugging;
+        debugging = true;
+        try {
+            loop(emulator, address, size, null);
         } finally {
-            if (mcpServer != null) mcpServer.setDebugIdle(false);
-            debugging = false;
+            debugging = wasDebugging;
         }
     }
 
     private void cancelTrace() {
+        if (mcpServer != null) {
+            mcpServer.stopTraces();
+        }
         if (traceHook != null) {
             traceHook.detach();
             traceHook = null;
@@ -324,7 +357,7 @@ public abstract class AbstractARMDebugger implements Debugger {
         }
     }
 
-    private boolean debugging;
+    private volatile boolean debugging;
 
     @Override
     public boolean isDebugging() {
@@ -353,15 +386,11 @@ public abstract class AbstractARMDebugger implements Debugger {
                 if (instructions.length > 0 && breakMnemonic.equals(instructions[0].getMnemonic())) {
                     breakMnemonic = null;
                     backend.setFastDebug(true);
-                    cancelTrace();
-                    debugging = true;
-                    loop(emulator, address, size, null);
+                    pause(address, size, null);
                 }
             }
         } catch (Exception e) {
             log.warn("process hook failed", e);
-        } finally {
-            debugging = false;
         }
     }
 
@@ -374,17 +403,10 @@ public abstract class AbstractARMDebugger implements Debugger {
         } else {
             address = backend.reg_read(Arm64Const.UC_ARM64_REG_PC).longValue();
         }
-        notifyBreakpointHit(address, reason);
         try {
-            cancelTrace();
-            debugging = true;
-            if (mcpServer != null) mcpServer.setDebugIdle(true);
-            loop(emulator, address, 4, null);
+            pause(address, 4, reason);
         } catch (Exception e) {
             log.warn("debug failed", e);
-        } finally {
-            if (mcpServer != null) mcpServer.setDebugIdle(false);
-            debugging = false;
         }
     }
 
@@ -394,7 +416,178 @@ public abstract class AbstractARMDebugger implements Debugger {
 
     private String breakMnemonic;
 
-    protected abstract void loop(Emulator<?> emulator, long address, int size, DebugRunnable<?> runnable) throws Exception;
+    /**
+     * Milliseconds the loop waits for an MCP command before it looks at the console again.
+     */
+    private static final int CONSOLE_POLL_MILLIS = 50;
+
+    /**
+     * Reads commands until one resumes emulation: lines from the console, and commands of the MCP tools once the
+     * server runs. Without it the console read blocks, as with a Scanner; with it the console is polled, so both
+     * are served and no byte past a line is taken from System.in. A debug server answers its client instead.
+     */
+    protected void loop(Emulator<?> emulator, long address, int size, DebugRunnable<?> runnable) throws Exception {
+        Backend backend = emulator.getBackend();
+        boolean thumb = emulator.is32Bit() && ARM.isThumb(backend);
+        long nextAddress = 0;
+
+        try {
+            if (address != -1) {
+                RunnableTask runningTask = emulator.getThreadDispatcher().getRunningTask();
+                System.out.println("debugger break at: 0x" + Long.toHexString(address) + (runningTask == null ? "" : (" @ " + runningTask)));
+                emulator.showRegs();
+            }
+            if (address > 0) {
+                nextAddress = disassemble(emulator, address, size, thumb);
+            }
+        } catch (BackendException e) {
+            e.printStackTrace(System.err);
+        }
+
+        LoopContext context = new LoopContext(address, nextAddress, runnable);
+        if (mcpServer != null) {
+            mcpServer.loopEntered();
+        }
+        try {
+            while (true) {
+                String line;
+                if (mcpServer == null) {
+                    line = console.readLine();
+                } else {
+                    if (mcpServer.serve(context, CONSOLE_POLL_MILLIS, TimeUnit.MILLISECONDS)) {
+                        break;
+                    }
+                    line = console.pollLine();
+                    if (line == null) {
+                        continue;
+                    }
+                }
+                line = line.trim();
+                try {
+                    if ("d".equals(line) || "dis".equals(line)) {
+                        emulator.showRegs();
+                        disassemble(emulator, address, size, thumb);
+                        continue;
+                    }
+                    if (line.startsWith("d0x")) {
+                        if (line.endsWith("L")) {
+                            line = line.substring(0, line.length() - 1);
+                        }
+                        long da = Long.parseLong(line.substring(3), 16);
+                        if (emulator.is32Bit()) {
+                            disassembleBlock(emulator, da & 0xfffffffeL, (da & 1) == 1);
+                        } else {
+                            disassembleBlock(emulator, da & 0xfffffffffffffffcL, false);
+                        }
+                        continue;
+                    }
+                    if (handleWriteCommand(backend, line)) {
+                        continue;
+                    }
+                    if (handleCommon(backend, line, address, size, nextAddress, runnable)) {
+                        break;
+                    }
+                } catch (RuntimeException | DecoderException e) {
+                    e.printStackTrace(System.err);
+                }
+                if (mcpServer != null) { // Back in the loop after the command, which may have run the target
+                    mcpServer.loopEntered();
+                }
+            }
+        } finally {
+            if (mcpServer != null) {
+                mcpServer.loopExited();
+            }
+        }
+    }
+
+    /**
+     * The loop as MCP tools see it.
+     */
+    private final class LoopContext implements DebuggerLoop {
+        private final long address;
+        private final long nextAddress;
+        private final DebugRunnable<?> runnable;
+
+        LoopContext(long address, long nextAddress, DebugRunnable<?> runnable) {
+            this.address = address;
+            this.nextAddress = nextAddress;
+            this.runnable = runnable;
+        }
+
+        @Override
+        public boolean isBetweenRuns() {
+            return address == -1 || !emulator.isRunning();
+        }
+
+        @Override
+        public boolean stepOver() {
+            return AbstractARMDebugger.this.stepOver(nextAddress);
+        }
+
+        @Override
+        public void stepInto(int count) {
+            setSingleStep(count);
+        }
+
+        @Override
+        public void stepToNextBlock() {
+            AbstractARMDebugger.this.stepToNextBlock();
+        }
+
+        @Override
+        public void stepUntilMnemonic(String mnemonic) {
+            AbstractARMDebugger.this.stepUntilMnemonic(mnemonic);
+        }
+
+        @Override
+        public void runTool(String[] args) throws Exception {
+            if (runnable == null) {
+                throw new IllegalStateException("Paused in the code, where no run starts: resume until the run in progress ends.");
+            }
+            runTarget(runnable, args);
+        }
+    }
+
+    /**
+     * Sets a temporary breakpoint at the next instruction, unless a breakpoint is there already: that one stays as
+     * it is, permanent or with its callback. False when the next address is not known.
+     */
+    private boolean stepOver(long nextAddress) {
+        if (nextAddress == 0) {
+            return false;
+        }
+        if (!breakMap.containsKey(nextAddress & ~1)) {
+            addBreakPoint(nextAddress).setTemporary(true);
+        }
+        return true;
+    }
+
+    private void stepToNextBlock() {
+        if (!blockHooked) {
+            blockHooked = true;
+            emulator.getBackend().hook_add_new((BlockHook) this, 1, 0, emulator);
+        }
+        breakNextBlock = true;
+    }
+
+    private void stepUntilMnemonic(String mnemonic) {
+        breakMnemonic = mnemonic;
+        emulator.getBackend().setFastDebug(false);
+    }
+
+    /**
+     * Runs the target through the runnable; the traces end with the run.
+     */
+    private void runTarget(DebugRunnable<?> runnable, String[] args) throws Exception {
+        try {
+            callbackRunning = true;
+            runnable.runWithArgs(args);
+        } finally {
+            callbackRunning = false;
+            cancelTrace();
+        }
+    }
 
     protected boolean callbackRunning;
     private volatile DebugRunnable<?> currentRunnable;
@@ -413,19 +606,17 @@ public abstract class AbstractARMDebugger implements Debugger {
         T ret;
         try {
             callbackRunning = true;
-            if (mcpServer != null) mcpServer.setDebugIdle(false);
             ret = runnable.runWithArgs(null);
         } finally {
             callbackRunning = false;
         }
+        boolean wasDebugging = debugging;
         try {
             cancelTrace();
             debugging = true;
-            if (mcpServer != null) mcpServer.setDebugIdle(true);
             loop(emulator, -1, 0, runnable);
         } finally {
-            if (mcpServer != null) mcpServer.setDebugIdle(false);
-            debugging = false;
+            debugging = wasDebugging;
         }
         return ret;
     }
@@ -575,7 +766,7 @@ public abstract class AbstractARMDebugger implements Debugger {
         if (existingHook != null) {
             existingHook.detach();
         }
-        TraceMemoryHook hook = new TraceMemoryHook(isRead);
+        TraceMemoryHook hook = new TraceMemoryHook.Replayable(isRead);
         long begin, end;
         if (matcher.find()) {
             begin = Utils.parseNumber(matcher.group(1));
@@ -645,7 +836,7 @@ public abstract class AbstractARMDebugger implements Debugger {
             Pointer pointer = UnidbgPointer.pointer(emulator, addr);
             if (pointer != null && tokens.length > 1) {
                 byte[] data = Hex.decodeHex(tokens[1].toCharArray());
-                pointer.write(0, data, 0, data.length);
+                writeCode(addr, data);
                 dumpMemory(pointer, data.length, pointer.toString(), null);
             } else {
                 System.out.println(addr + " is null");
@@ -692,21 +883,11 @@ public abstract class AbstractARMDebugger implements Debugger {
         if (line.startsWith("run") && runnable != null) {
             String arg = line.substring(3).trim();
             try {
-                callbackRunning = true;
-                if (mcpServer != null) mcpServer.setDebugIdle(false);
-                if (!arg.isEmpty()) {
-                    String[] args = arg.split("\\s+");
-                    runnable.runWithArgs(args);
-                } else {
-                    runnable.runWithArgs(null);
-                }
+                runTarget(runnable, arg.isEmpty() ? null : arg.split("\\s+"));
                 notifyExecutionCompleted();
             } catch (Exception e) {
                 log.warn("runWithArgs failed: arg={}", arg, e);
                 notifyExecutionError(e);
-            } finally {
-                callbackRunning = false;
-                if (mcpServer != null) mcpServer.setDebugIdle(true);
             }
             return false;
         }
@@ -729,39 +910,23 @@ public abstract class AbstractARMDebugger implements Debugger {
             startMcpServer(line);
             return false;
         }
-        if ("_mcp".equals(line)) {
-            if (mcpServer != null) {
-                mcpServer.executePendingOperation();
-            }
-            return false;
-        }
         if (runnable == null || callbackRunning) {
             if ("c".equals(line)) { // continue
                 return true;
             }
         } else {
             if ("c".equals(line)) {
-                try {
-                    callbackRunning = true;
-                    if (mcpServer != null) mcpServer.setDebugIdle(false);
-                    runnable.runWithArgs(null);
-                    cancelTrace();
-                    notifyExecutionCompleted();
-                    return false;
-                } finally {
-                    callbackRunning = false;
-                    if (mcpServer != null) mcpServer.setDebugIdle(true);
-                }
+                runTarget(runnable, null);
+                notifyExecutionCompleted();
+                return false;
             }
         }
         if ("n".equals(line)) {
-            if (nextAddress == 0) {
-                System.out.println("Next address failed.");
-                return false;
-            } else {
-                addBreakPoint(nextAddress).setTemporary(true);
+            if (stepOver(nextAddress)) {
                 return true;
             }
+            System.out.println("Next address failed.");
+            return false;
         }
         if (line.startsWith("st")) { // search stack
             int index = line.indexOf(' ');
@@ -934,9 +1099,12 @@ public abstract class AbstractARMDebugger implements Debugger {
                 filterAddress = Utils.parseNumber(filter);
             }
             for (Module module : memory.getLoadedModules()) {
-                if (filter == null || module.getPath().toLowerCase().contains(filter.toLowerCase()) || (filterAddress >= module.base && filterAddress < module.base + module.size)) {
-                    sb.append(String.format("[%3s][%" + maxLengthSoName.length() + "s] ", index++, FilenameUtils.getName(module.name)));
-                    sb.append(String.format("[0x%0" + Long.toHexString(memory.getMaxSizeOfLibrary()).length() + "x-0x%x]", module.getBaseHeader(), module.base + module.size));
+                if (filter == null || module.getPath().toLowerCase().contains(filter.toLowerCase()) || module.contains(filterAddress)) {
+                    sb.append(String.format("[%3s][", index++));
+                    ARM.appendHex(sb, FilenameUtils.getName(module.name), maxLengthSoName.length(), ' ', false);
+                    sb.append("] [");
+                    ARM.appendHex(sb, module.getBaseHeader(), Long.toHexString(memory.getMaxSizeOfLibrary()).length(), '0', false);
+                    sb.append(String.format("-0x%x]", module.base + module.size));
                     sb.append(module.getPath());
                     sb.append("\n");
                 }
@@ -952,7 +1120,6 @@ public abstract class AbstractARMDebugger implements Debugger {
             case "vbs":  // view breakpoints
                 Memory memory = emulator.getMemory();
                 StringBuilder sb = new StringBuilder("* means temporary bp:\n");
-                String maxLengthSoName = memory.getMaxLengthLibraryName();
                 for (Map.Entry<Long, BreakPoint> entry : breakMap.entrySet()) {
                     address = entry.getKey();
                     BreakPoint bp = entry.getValue();
@@ -967,12 +1134,14 @@ public abstract class AbstractARMDebugger implements Debugger {
                     }
 
                     if (ins == null) {
-                        sb.append(String.format("[%" + String.valueOf(maxLengthSoName).length() + "s]", "0x" + Long.toHexString(address)));
+                        sb.append('[');
+                        ARM.appendHex(sb, "0x" + Long.toHexString(address), ARM.maxLengthLibraryName(memory), ' ', false);
+                        sb.append(']');
                         if (bp.isTemporary()) {
                             sb.append('*');
                         }
                     } else {
-                        sb.append(ARM.assembleDetail(emulator, ins, address, bp.isThumb(), bp.isTemporary(), memory.getMaxLengthLibraryName().length()));
+                        sb.append(ARM.assembleDetail(emulator, ins, address, bp.isThumb(), bp.isTemporary(), ARM.maxLengthLibraryName(memory)));
                     }
                     sb.append("\n");
                 }
@@ -986,11 +1155,7 @@ public abstract class AbstractARMDebugger implements Debugger {
                 setSingleStep(1);
                 return true;
             case "nb":
-                if (!blockHooked) {
-                    blockHooked = true;
-                    emulator.getBackend().hook_add_new((BlockHook) this, 1, 0, emulator);
-                }
-                breakNextBlock = true;
+                stepToNextBlock();
                 return true;
         }
         if (line.startsWith("s")) {
@@ -998,8 +1163,7 @@ public abstract class AbstractARMDebugger implements Debugger {
                 setSingleStep(Integer.parseInt(line.substring(1)));
                 return true;
             } catch (NumberFormatException e) {
-                breakMnemonic = line.substring(1);
-                backend.setFastDebug(false);
+                stepUntilMnemonic(line.substring(1));
                 return true;
             }
         }
@@ -1015,9 +1179,7 @@ public abstract class AbstractARMDebugger implements Debugger {
                     System.err.println("patch code failed: nextAddress=0x" + Long.toHexString(nextAddress) + ", codeSize=" + code.length);
                     return false;
                 }
-                Pointer pointer = UnidbgPointer.pointer(emulator, address);
-                assert pointer != null;
-                pointer.write(0, code, 0, code.length);
+                writeCode(address, code);
                 disassemble(emulator, originalAddress, size, isThumb);
                 return false;
             } catch (AssembleFailedKeystoneException e) {
@@ -1198,7 +1360,7 @@ public abstract class AbstractARMDebugger implements Debugger {
     final long disassemble(Emulator<?> emulator, long address, int size, boolean thumb) {
         long next = 0;
         boolean on = false;
-        int maxLength = emulator.getMemory().getMaxLengthLibraryName().length();
+        int maxLength = ARM.maxLengthLibraryName(emulator.getMemory());
         StringBuilder sb = new StringBuilder();
         appendSymbolInfo(sb, emulator, address);
         long nextAddr = address - size;
@@ -1262,7 +1424,7 @@ public abstract class AbstractARMDebugger implements Debugger {
         Instruction[] insns = emulator.disassemble(nextAddr, code, thumb, 0);
         for (Instruction ins : insns) {
             sb.append("    ");
-            sb.append(ARM.assembleDetail(emulator, ins, nextAddr, thumb, false, emulator.getMemory().getMaxLengthLibraryName().length())).append('\n');
+            sb.append(ARM.assembleDetail(emulator, ins, nextAddr, thumb, false, ARM.maxLengthLibraryName(emulator.getMemory()))).append('\n');
             nextAddr += ins.getSize();
         }
         System.out.println(sb);
@@ -1275,8 +1437,8 @@ public abstract class AbstractARMDebugger implements Debugger {
             MemRegion region = emulator.getSvcMemory().findRegion(address);
             if (region != null) {
                 String name = region.getName();
-                int maxLength = memory.getMaxLengthLibraryName().length();
-                if (name.length() > maxLength) {
+                int maxLength = ARM.maxLengthLibraryName(memory);
+                if (maxLength > 0 && name.length() > maxLength) {
                     name = name.substring(name.length() - maxLength);
                 }
                 module = new Module(name, region.begin, region.end - region.begin, Collections.emptyMap(), Collections.emptyList(), null) {
@@ -1316,10 +1478,50 @@ public abstract class AbstractARMDebugger implements Debugger {
 
     @Override
     public final void brk(UnidbgPointer pc, int svcNumber) {
-        if (pc != null) {
-            removeBreakPoint(pc.peer);
+        if (pc == null) {
+            debug();
+            return;
         }
-        debug();
+        Backend backend = emulator.getBackend();
+        boolean thumb = emulator.is32Bit() && ARM.isThumb(backend);
+        int size = thumb && !ARM.isThumb32(pc.getShort(0)) ? 2 : 4;
+        if (breakMap.containsKey(pc.peer)) { // A soft breakpoint: a hit as the code hook of unicorn makes
+            onBreak(backend, pc.peer, size, null);
+        } else {
+            onGuestBreak(backend, pc, size, thumb, svcNumber);
+        }
+    }
+
+    /**
+     * A breakpoint instruction of the program itself, such as __builtin_trap(), which ends it with SIGTRAP on a device:
+     * the debugger goes on behind it, as gdb and lldb do, unless its commands moved the pc. Without any commands, at the
+     * end of the console input, the run fails.
+     */
+    private void onGuestBreak(Backend backend, UnidbgPointer pc, int size, boolean thumb, int number) {
+        String instruction = (emulator.is64Bit() ? "brk #0x" : "bkpt #0x") + Integer.toHexString(number);
+        try {
+            pause(pc.peer, size, instruction);
+        } catch (NoSuchElementException e) {
+            backend.emu_stop();
+            throw new BackendException(instruction + " of the program at " + pc, e);
+        } catch (Exception e) {
+            log.warn("debug failed", e);
+        }
+        int pcReg = emulator.is64Bit() ? Arm64Const.UC_ARM64_REG_PC : ArmConst.UC_ARM_REG_PC;
+        boolean moved = !pc.equals(UnidbgPointer.register(emulator, pcReg));
+        if (!thumb) {
+            if (!moved) {
+                backend.reg_write(pcReg, pc.peer + size);
+            }
+            return;
+        }
+        Cpsr cpsr = Cpsr.getArm(backend); // before the write of the pc, which leaves the IT block on some backends
+        if (moved) {
+            cpsr.leaveIt();
+        } else {
+            backend.reg_write(pcReg, pc.peer + size | 1);
+            cpsr.advanceIt();
+        }
     }
 
     @Override
@@ -1367,8 +1569,7 @@ public abstract class AbstractARMDebugger implements Debugger {
                 }
                 pendingMcpTools.clear();
                 mcpServer.start();
-                scannerNeedsRefresh = true;
-                mcpServer.setDebugIdle(true);
+                mcpServer.loopEntered();
                 mcpServerIndex = i;
                 System.out.println("MCP server started on port " + port);
                 printMcpConfig(port, i);
@@ -1389,19 +1590,17 @@ public abstract class AbstractARMDebugger implements Debugger {
 
     private void printMcpConfig(int port, int index) {
         String serverName = index == 0 ? "unidbg-mcp-server" : "unidbg-mcp-server-" + index;
-        System.out.println("Add to Cursor MCP settings:");
+        String url = "http://localhost:" + port + "/mcp";
+        System.out.println("Add to the MCP settings of Cursor and other clients (Streamable HTTP):");
         System.out.println("{");
         System.out.println("  \"mcpServers\": {");
         System.out.println("    \"" + serverName + "\": {");
-        System.out.println("      \"type\": \"sse\",");
-        System.out.println("      \"url\": \"http://localhost:" + port + "/sse\"");
+        System.out.println("      \"url\": \"" + url + "\"");
         System.out.println("    }");
         System.out.println("  }");
         System.out.println("}");
-    }
-
-    private void notifyBreakpointHit(long address) {
-        notifyBreakpointHit(address, null);
+        System.out.println("Claude Code: claude mcp add --transport http " + serverName + " " + url);
+        System.out.println("Clients of the older HTTP+SSE transport: http://localhost:" + port + "/sse");
     }
 
     private void notifyBreakpointHit(long address, String reason) {
@@ -1423,16 +1622,14 @@ public abstract class AbstractARMDebugger implements Debugger {
             data.put("module", module.name);
             data.put("offset", "0x" + Long.toHexString(address - module.base));
         }
-        mcpServer.queueEvent(data);
-        mcpServer.broadcastNotification("breakpoint_hit", data);
+        mcpServer.publishStop(data, true);
     }
 
     void notifyExecutionCompleted() {
         if (mcpServer == null) return;
         JSONObject data = new JSONObject(true);
         data.put("event", "execution_completed");
-        mcpServer.queueEvent(data);
-        mcpServer.broadcastNotification("execution_completed", data);
+        mcpServer.publishStop(data, false);
     }
 
     private void notifyExecutionError(Exception e) {
@@ -1440,12 +1637,12 @@ public abstract class AbstractARMDebugger implements Debugger {
         JSONObject data = new JSONObject(true);
         data.put("event", "execution_error");
         data.put("error", e.getClass().getName() + ": " + (e.getMessage() != null ? e.getMessage() : e.toString()));
-        mcpServer.queueEvent(data);
-        mcpServer.broadcastNotification("execution_error", data);
+        mcpServer.publishStop(data, false);
     }
 
     public void notifyExecutionStarted(long address) {
         if (mcpServer == null) return;
+        mcpServer.executionStarted();
         Module module = emulator.getMemory().findModuleByAddress(address);
         if (module == null) return;
         JSONObject data = new JSONObject(true);
@@ -1453,8 +1650,16 @@ public abstract class AbstractARMDebugger implements Debugger {
         data.put("pc", "0x" + Long.toHexString(address));
         data.put("module", module.name);
         data.put("offset", "0x" + Long.toHexString(address - module.base));
-        mcpServer.queueEvent(data);
-        mcpServer.broadcastNotification("execution_started", data);
+        mcpServer.publishEvent(data);
+    }
+
+    /**
+     * An emulation ended with an exception, which a function call returns as -1.
+     */
+    public void notifyEmulateFailed(RuntimeException e) {
+        if (mcpServer != null) {
+            mcpServer.emulateFailed(e);
+        }
     }
 
     @Override

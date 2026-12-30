@@ -4,6 +4,7 @@ import com.github.unidbg.arm.backend.Backend;
 import com.github.unidbg.file.NewFileIO;
 import com.github.unidbg.file.linux.BaseAndroidFileIO;
 import com.github.unidbg.file.linux.IOConstants;
+import com.github.unidbg.unix.UnixEmulator;
 import com.sun.jna.Pointer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -15,27 +16,29 @@ public class EventFD extends BaseAndroidFileIO implements NewFileIO {
 
     private static final Logger log = LoggerFactory.getLogger(EventFD.class);
 
+    private static final int COUNTER_SIZE = 8;
+
     private final boolean semaphore;
-    private final boolean nonblock;
     private long counter;
 
     public EventFD(int initval, boolean semaphore, boolean nonblock) {
-        super(IOConstants.O_RDWR);
-        this.counter = initval;
+        super(nonblock ? IOConstants.O_RDWR | IOConstants.O_NONBLOCK : IOConstants.O_RDWR);
+        this.counter = initval & 0xffffffffL;
         this.semaphore = semaphore;
-        this.nonblock = nonblock;
+    }
+
+    @Override
+    public int getLeastReadSize() {
+        return COUNTER_SIZE;
     }
 
     @Override
     public int read(Backend backend, Pointer buffer, int count) {
-        if (count != 8) {
-            return super.read(backend, buffer, count);
-        }
         if (counter == 0) {
-            if (nonblock) {
-                return -1;
+            if ((oflags & IOConstants.O_NONBLOCK) != 0) {
+                return -UnixEmulator.EAGAIN;
             } else {
-                throw new UnsupportedOperationException();
+                throw new UnsupportedOperationException("The guest waits for a counter that is 0, and no other thread of it runs meanwhile that could add to it");
             }
         }
         if (semaphore) {
@@ -45,25 +48,43 @@ public class EventFD extends BaseAndroidFileIO implements NewFileIO {
             buffer.setLong(0, counter);
             counter = 0;
         }
-        return 8;
+        return COUNTER_SIZE;
+    }
+
+    @Override
+    public boolean canRead() {
+        return counter > 0;
+    }
+
+    private long totalWrites;
+
+    @Override
+    public long getTotalInput() {
+        return totalWrites;
     }
 
     @Override
     public int write(byte[] data) {
-        if (data.length != 8) {
-            return super.write(data);
+        if (data.length < COUNTER_SIZE) {
+            return -UnixEmulator.EINVAL;
         }
 
         ByteBuffer buffer = ByteBuffer.wrap(data);
         buffer.order(ByteOrder.LITTLE_ENDIAN);
         long cnt = buffer.getLong();
         counter += cnt;
+        totalWrites++;
         log.debug("write cnt={}, counter={}", cnt, counter);
-        return 8;
+        return COUNTER_SIZE;
     }
 
     @Override
     public void close() {
+    }
+
+    @Override
+    public String getPath() {
+        return "anon_inode:[eventfd]";
     }
 
 }

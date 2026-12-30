@@ -20,10 +20,27 @@ public interface FileIO {
 
     int pread(Backend backend, Pointer buffer, int count, long offset);
 
+    /**
+     * Writes without moving the position of the file.
+     */
+    default int pwrite(byte[] data, long offset) {
+        long position = lseek(0, SEEK_CUR);
+        if (position < 0) {
+            return (int) position; // a pipe or a socket
+        }
+        lseek(offset, SEEK_SET);
+        int written = write(data);
+        lseek(position, SEEK_SET);
+        return written;
+    }
+
     int fcntl(Emulator<?> emulator, int cmd, long arg);
 
     int ioctl(Emulator<?> emulator, long request, long argp);
 
+    /**
+     * @return the file of a descriptor that dup makes, which is this one: both descriptors share its position and its flags.
+     */
     FileIO dup2();
 
     int connect(Pointer addr, int addrlen);
@@ -36,9 +53,9 @@ public interface FileIO {
 
     int sendto(byte[] data, int flags, Pointer dest_addr, int addrlen);
 
-    int lseek(int offset, int whence);
+    long lseek(long offset, int whence);
 
-    int ftruncate(int length);
+    int ftruncate(long length);
 
     int getpeername(Pointer addr, Pointer addrlen);
 
@@ -48,9 +65,7 @@ public interface FileIO {
 
     int getsockname(Pointer addr, Pointer addrlen);
 
-    long mmap2(Emulator<?> emulator, long addr, int aligned, int prot, int offset, int length) throws IOException;
-
-    int llseek(long offset, Pointer result, int whence);
+    long mmap2(Emulator<?> emulator, long addr, int aligned, int prot, long offset, int length) throws IOException;
 
     int recvfrom(Backend backend, Pointer buf, int len, int flags, Pointer src_addr, Pointer addrlen);
 

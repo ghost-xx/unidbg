@@ -10,6 +10,9 @@ import java.nio.ByteBuffer;
 
 public class MachOLibraryFile implements LibraryFile {
 
+    /** Where the guest sees the files that were opened outside its root directory. */
+    static final String DIRECTORY = "/vendor/lib/";
+
     protected final File file;
 
     protected MachOLibraryFile(File file) {
@@ -33,7 +36,7 @@ public class MachOLibraryFile implements LibraryFile {
 
     @Override
     public LibraryFile resolveLibrary(Emulator<?> emulator, String soName) {
-        File file = new File(this.file.getParentFile(), soName);
+        File file = new File(this.file.getParentFile(), soName.replace("@loader_path/", ""));
         return file.canRead() ? new MachOLibraryFile(file) : null;
     }
 
@@ -44,7 +47,7 @@ public class MachOLibraryFile implements LibraryFile {
 
     @Override
     public String getPath() {
-        return "/vendor/lib/" + file.getName();
+        return DIRECTORY + file.getName();
     }
 
 }

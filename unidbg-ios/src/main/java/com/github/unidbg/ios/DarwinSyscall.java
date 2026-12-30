@@ -14,10 +14,13 @@ public interface DarwinSyscall {
     int MACH_MSGH_BITS_COMPLEX = 0x80000000;	/* message is complex */
 
     int TASK_BOOTSTRAP_PORT = 4;
+    int TASK_DEBUG_CONTROL_PORT = 10; // where a debugger tells which log messages it wants, which there is none of
 
     int HOST_PRIORITY_INFO = 5; /* priority information */
 
     int NOTIFY_STATUS_OK = 0;
+
+    int LAUNCHD_PID = 1; // the parent of every application
 
     int MAXCOMLEN = 16; /* max command name remembered */
 
@@ -33,6 +36,7 @@ public interface DarwinSyscall {
     int RTM_IFINFO =	0xe;	/* iface going up/down etc. */
     int RTM_NEWADDR =      0xc;    /* address being added to iface */
 
+    int SYSCTL_NAME2OID = 3; /* below CTL_UNSPEC: the number of the name that is given to it */
     int SYSCTL_PROC_NATIVE = 101;
 
     int KERN_OSTYPE	   = 1;	/* string: system version */
@@ -47,6 +51,7 @@ public interface DarwinSyscall {
     int KERN_PROCARGS2 = 49;
     int KERN_USRSTACK64 = 59;/* LP64 user stack query */
     int KERN_OSVERSION = 65; /* for build number i.e. 9A127 */
+    int KERN_OSPRODUCTVERSION = 138; /* found by its name only: the kernel gives it a number when it starts */
 
     int HW_MACHINE	 = 1;		/* string: machine class */
     int HW_MODEL =	 2;		/* string: specific machine model */
@@ -74,6 +79,9 @@ public interface DarwinSyscall {
 
     int KERN_PROC_PID = 1; /* by process id */
 
+    int P_LP64 = 0x4; /* process is LP64 */
+    int P_EXEC = 0x4000; /* process called exec */
+
     int CPU_TYPE_ARM = 12;
     int CPU_SUBTYPE_ARM_V7 = 9;
 
@@ -88,12 +96,14 @@ public interface DarwinSyscall {
 
     int STATIC_PORT = 0x88;
 
+    // where they differ from those of Linux in UnixEmulator
+    int ENXIO = 6; /* Device not configured */
+    int ENOTSUP = 45; /* Operation not supported */
+    int EADDRINUSE = 48; /* Address already in use */
     int ETIMEDOUT = 60; /* Operation timed out */
-
-    long nanoTime = System.nanoTime();
-    int CLOCK_REALTIME = 0;
-    int CLOCK_MONOTONIC_RAW = 4;
-    int CLOCK_MONOTONIC = 6;
-    int CLOCK_REALTIME_ALARM = 8;
+    int ECONNREFUSED = 61; /* Connection refused */
+    int ENOSYS = 78; /* Function not implemented */
+    int EBADEXEC = 85; /* Bad executable (or shared library) */
+    int EOPNOTSUPP = 102; /* Operation not supported on socket */
 
 }

@@ -3,13 +3,11 @@ package com.github.unidbg.linux.android.dvm;
 import java.lang.reflect.AccessibleObject;
 import java.lang.reflect.Member;
 import java.lang.reflect.Modifier;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.UUID;
 
-public class DvmMethod extends Hashable {
+public class DvmMethod {
 
-    private final DvmClass dvmClass;
+    final DvmClass dvmClass;
     final String methodName;
     final String args;
     final boolean isStatic;
@@ -61,263 +59,168 @@ public class DvmMethod extends Hashable {
         return isStatic;
     }
 
-    DvmObject<?>  callStaticObjectMethod(VarArg varArg) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callStaticObjectMethod(vm, dvmClass, this, varArg);
+    /**
+     * Call the method of the {@link Jni}, which has one for each type a method returns.
+     * @param type   the return type of the function of the JNI
+     * @param object null for a static method
+     * @param args   a {@link VaList} for the functions that end with V or A, which come to the method that ends with V
+     * @return the boxed value, null for V
+     */
+    final Object call(char type, DvmObject<?> object, VarArg args) {
+        Jni jni = dvmClass.checkJni();
+        if (args instanceof VaList) {
+            VaList vaList = (VaList) args;
+            return isStatic ? callStaticV(jni, type, vaList) : callV(jni, type, object, vaList);
+        } else {
+            return isStatic ? callStatic(jni, type, args) : call(jni, type, object, args);
+        }
     }
 
-    DvmObject<?>  callStaticObjectMethodV(VaList vaList) {
+    private Object call(Jni jni, char type, DvmObject<?> object, VarArg varArg) {
         BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callStaticObjectMethodV(vm, dvmClass, this, vaList);
+        switch (type) {
+            case 'L':
+                return jni.callObjectMethod(vm, object, this, varArg);
+            case 'Z':
+                return jni.callBooleanMethod(vm, object, this, varArg);
+            case 'B':
+                return jni.callByteMethod(vm, object, this, varArg);
+            case 'C':
+                return jni.callCharMethod(vm, object, this, varArg);
+            case 'S':
+                return jni.callShortMethod(vm, object, this, varArg);
+            case 'I':
+                return jni.callIntMethod(vm, object, this, varArg);
+            case 'J':
+                return jni.callLongMethod(vm, object, this, varArg);
+            case 'F':
+                return jni.callFloatMethod(vm, object, this, varArg);
+            case 'D':
+                return jni.callDoubleMethod(vm, object, this, varArg);
+            case 'V':
+                jni.callVoidMethod(vm, object, this, varArg);
+                return null;
+            default:
+                throw new IllegalStateException("type=" + type);
+        }
     }
 
-    DvmObject<?>  callStaticObjectMethodA(VaList vaList) {
+    private Object callV(Jni jni, char type, DvmObject<?> object, VaList vaList) {
         BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callStaticObjectMethodV(vm, dvmClass, this, vaList);
+        switch (type) {
+            case 'L':
+                return jni.callObjectMethodV(vm, object, this, vaList);
+            case 'Z':
+                return jni.callBooleanMethodV(vm, object, this, vaList);
+            case 'B':
+                return jni.callByteMethodV(vm, object, this, vaList);
+            case 'C':
+                return jni.callCharMethodV(vm, object, this, vaList);
+            case 'S':
+                return jni.callShortMethodV(vm, object, this, vaList);
+            case 'I':
+                return jni.callIntMethodV(vm, object, this, vaList);
+            case 'J':
+                return jni.callLongMethodV(vm, object, this, vaList);
+            case 'F':
+                return jni.callFloatMethodV(vm, object, this, vaList);
+            case 'D':
+                return jni.callDoubleMethodV(vm, object, this, vaList);
+            case 'V':
+                jni.callVoidMethodV(vm, object, this, vaList);
+                return null;
+            default:
+                throw new IllegalStateException("type=" + type);
+        }
     }
 
-    DvmObject<?>  callObjectMethod(DvmObject<?>  dvmObject, VarArg varArg) {
+    private Object callStatic(Jni jni, char type, VarArg varArg) {
         BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callObjectMethod(vm, dvmObject, this, varArg);
+        switch (type) {
+            case 'L':
+                return jni.callStaticObjectMethod(vm, dvmClass, this, varArg);
+            case 'Z':
+                return jni.callStaticBooleanMethod(vm, dvmClass, this, varArg);
+            case 'B':
+                return jni.callStaticByteMethod(vm, dvmClass, this, varArg);
+            case 'C':
+                return jni.callStaticCharMethod(vm, dvmClass, this, varArg);
+            case 'S':
+                return jni.callStaticShortMethod(vm, dvmClass, this, varArg);
+            case 'I':
+                return jni.callStaticIntMethod(vm, dvmClass, this, varArg);
+            case 'J':
+                return jni.callStaticLongMethod(vm, dvmClass, this, varArg);
+            case 'F':
+                return jni.callStaticFloatMethod(vm, dvmClass, this, varArg);
+            case 'D':
+                return jni.callStaticDoubleMethod(vm, dvmClass, this, varArg);
+            case 'V':
+                jni.callStaticVoidMethod(vm, dvmClass, this, varArg);
+                return null;
+            default:
+                throw new IllegalStateException("type=" + type);
+        }
     }
 
-    long callLongMethodA(DvmObject<?> dvmObject, VaList vaList) {
+    private Object callStaticV(Jni jni, char type, VaList vaList) {
         BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callLongMethodV(vm, dvmObject, this, vaList);
-    }
-
-    long callLongMethod(DvmObject<?>  dvmObject, VarArg varArg) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callLongMethod(vm, dvmObject, this, varArg);
-    }
-
-    long callLongMethodV(DvmObject<?>  dvmObject, VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callLongMethodV(vm, dvmObject, this, vaList);
-    }
-
-    DvmObject<?>  callObjectMethodV(DvmObject<?>  dvmObject, VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callObjectMethodV(vm, dvmObject, this, vaList);
-    }
-
-    DvmObject<?>  callObjectMethodA(DvmObject<?>  dvmObject, VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callObjectMethodV(vm, dvmObject, this, vaList);
-    }
-
-    byte callByteMethodV(DvmObject<?>  dvmObject, VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callByteMethodV(vm, dvmObject, this, vaList);
-    }
-
-    short callShortMethodV(DvmObject<?>  dvmObject, VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callShortMethodV(vm, dvmObject, this, vaList);
-    }
-
-    int callIntMethodV(DvmObject<?>  dvmObject, VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callIntMethodV(vm, dvmObject, this, vaList);
-    }
-
-    boolean callBooleanMethod(DvmObject<?>  dvmObject, VarArg varArg) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callBooleanMethod(vm, dvmObject, this, varArg);
-    }
-
-    boolean callBooleanMethodV(DvmObject<?>  dvmObject, VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callBooleanMethodV(vm, dvmObject, this, vaList);
-    }
-
-    boolean callBooleanMethodA(DvmObject<?>  dvmObject, VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callBooleanMethodV(vm, dvmObject, this, vaList);
-    }
-
-    int callIntMethod(DvmObject<?>  dvmObject, VarArg varArg) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callIntMethod(vm, dvmObject, this, varArg);
-    }
-
-    int callIntMethodA(DvmObject<?>  dvmObject, VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callIntMethodV(vm, dvmObject, this, vaList);
-    }
-
-    double callDoubleMethod(DvmObject<?>  dvmObject, VarArg varArg) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callDoubleMethod(vm, dvmObject, this, varArg);
-    }
-
-    char callCharMethodV(DvmObject<?>  dvmObject, VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callCharMethodV(vm, dvmObject, this, vaList);
-    }
-
-    void callVoidMethod(DvmObject<?>  dvmObject, VarArg varArg) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).callVoidMethod(vm, dvmObject, this, varArg);
-    }
-
-    int callStaticIntMethod(VarArg varArg) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callStaticIntMethod(vm, dvmClass, this, varArg);
-    }
-
-    int callStaticIntMethodV(VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callStaticIntMethodV(vm, dvmClass, this, vaList);
-    }
-
-    long callStaticLongMethodA(VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callStaticLongMethodV(vm, dvmClass, this, vaList);
-    }
-
-    long callStaticLongMethod(VarArg varArg) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callStaticLongMethod(vm, dvmClass, this, varArg);
-    }
-
-    long callStaticLongMethodV(VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callStaticLongMethodV(vm, dvmClass, this, vaList);
-    }
-
-    boolean CallStaticBooleanMethod(VarArg varArg) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callStaticBooleanMethod(vm, dvmClass, this, varArg);
-    }
-
-    boolean callStaticBooleanMethodV(VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callStaticBooleanMethodV(vm, dvmClass, this, vaList);
-    }
-
-    float callStaticFloatMethod(VarArg varArg) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callStaticFloatMethod(vm, dvmClass, this, varArg);
-    }
-
-    double callStaticDoubleMethod(VarArg varArg) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callStaticDoubleMethod(vm, dvmClass, this, varArg);
-    }
-
-    void callStaticVoidMethod(VarArg varArg) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).callStaticVoidMethod(vm, dvmClass, this, varArg);
-    }
-
-    void callStaticVoidMethodV(VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).callStaticVoidMethodV(vm, dvmClass, this, vaList);
-    }
-
-    void callStaticVoidMethodA(VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).callStaticVoidMethodV(vm, dvmClass, this, vaList);
+        switch (type) {
+            case 'L':
+                return jni.callStaticObjectMethodV(vm, dvmClass, this, vaList);
+            case 'Z':
+                return jni.callStaticBooleanMethodV(vm, dvmClass, this, vaList);
+            case 'B':
+                return jni.callStaticByteMethodV(vm, dvmClass, this, vaList);
+            case 'C':
+                return jni.callStaticCharMethodV(vm, dvmClass, this, vaList);
+            case 'S':
+                return jni.callStaticShortMethodV(vm, dvmClass, this, vaList);
+            case 'I':
+                return jni.callStaticIntMethodV(vm, dvmClass, this, vaList);
+            case 'J':
+                return jni.callStaticLongMethodV(vm, dvmClass, this, vaList);
+            case 'F':
+                return jni.callStaticFloatMethodV(vm, dvmClass, this, vaList);
+            case 'D':
+                return jni.callStaticDoubleMethodV(vm, dvmClass, this, vaList);
+            case 'V':
+                jni.callStaticVoidMethodV(vm, dvmClass, this, vaList);
+                return null;
+            default:
+                throw new IllegalStateException("type=" + type);
+        }
     }
 
     DvmObject<?> newObjectV(VaList vaList) {
         BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).newObjectV(vm, dvmClass, this, vaList);
-    }
-
-    DvmObject<?> newObjectA(VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).newObjectV(vm, dvmClass, this, vaList);
+        return dvmClass.checkJni().newObjectV(vm, dvmClass, this, vaList);
     }
 
     DvmObject<?> newObject(VarArg varArg) {
         BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).newObject(vm, dvmClass, this, varArg);
+        return dvmClass.checkJni().newObject(vm, dvmClass, this, varArg);
     }
 
-    void callVoidMethodV(DvmObject<?>  dvmObject, VaList vaList) {
+    final DvmObject<?> toReflectedMethod() {
         BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).callVoidMethodV(vm, dvmObject, this, vaList);
+        DvmObject<?> object = dvmClass.checkJni().toReflectedMethod(vm, dvmClass, this);
+        return object == null ? newReflectedMethod() : object;
     }
 
-    void callVoidMethodA(DvmObject<?>  dvmObject, VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        checkJni(vm, dvmClass).callVoidMethodV(vm, dvmObject, this, vaList);
-    }
-
-    float callFloatMethodV(DvmObject<?>  dvmObject, VaList vaList) {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).callFloatMethodV(vm, dvmObject, this, vaList);
-    }
-
-    final DvmObject<?>  toReflectedMethod() {
-        BaseVM vm = dvmClass.vm;
-        return checkJni(vm, dvmClass).toReflectedMethod(vm, dvmClass, this);
+    /**
+     * @return a java.lang.reflect.Method or Constructor whose value is this.
+     */
+    final DvmObject<?> newReflectedMethod() {
+        return dvmClass.vm.resolveClass(isConstructor() ? "java/lang/reflect/Constructor" : "java/lang/reflect/Method").newObject(this);
     }
 
     private Shorty[] shortyCache;
 
     public final Shorty[] decodeArgsShorty() {
-        if (shortyCache != null) {
-            return shortyCache;
+        if (shortyCache == null) {
+            shortyCache = Shorty.parse(args.substring(1, args.indexOf(')')));
         }
-
-        char[] chars = args.toCharArray();
-        List<Shorty> list = new ArrayList<>(chars.length);
-        int arrayDimensions = 0;
-        boolean isType = false;
-        Shorty shorty = null;
-        StringBuilder binaryName = new StringBuilder();
-        for (int i = 1; i < chars.length; i++) {
-            char c = chars[i];
-            if (c == ')') {
-                break;
-            }
-
-            if (isType) {
-                if (c == ';') {
-                    isType = false;
-                    shorty.setBinaryName(binaryName.toString());
-                    binaryName.delete(0, binaryName.length());
-                } else {
-                    binaryName.append(c);
-                }
-                continue;
-            }
-
-            char type = '0';
-            switch (c) {
-                case 'L':
-                    isType = true;
-                    type = c;
-                    break;
-                case 'B':
-                case 'C':
-                case 'I':
-                case 'S':
-                case 'Z':
-                case 'D':
-                case 'F':
-                case 'J':
-                    type = c;
-                    break;
-                case '[':
-                    arrayDimensions++;
-                    break;
-                default:
-                    throw new IllegalStateException("i=" + i + ", char=" + chars[i] + ", args=" + args);
-            }
-
-            if (type == '0') {
-                continue;
-            }
-
-            shorty = new Shorty(arrayDimensions, type);
-            list.add(shorty);
-            arrayDimensions = 0;
-        }
-        shortyCache = list.toArray(new Shorty[0]);
         return shortyCache;
     }
 

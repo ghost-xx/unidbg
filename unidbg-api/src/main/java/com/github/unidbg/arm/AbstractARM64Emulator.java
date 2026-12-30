@@ -38,11 +38,8 @@ import java.io.File;
 import java.io.PrintStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
-import java.util.HashMap;
-import java.util.Map;
 
 public abstract class AbstractARM64Emulator<T extends NewFileIO> extends AbstractEmulator<T> implements ARMEmulator<T> {
 
@@ -53,17 +50,23 @@ public abstract class AbstractARM64Emulator<T extends NewFileIO> extends Abstrac
 
     private static final long LR = 0x7ffff0000L;
 
+    /** A program with several hundred libraries, as every app with the UIKit of a recent iOS, needs more than 32-bit programs do. */
+    private static final long SVC_BASE = 0xfff00000L;
+    private static final int SVC_SIZE = 0xf0000;
+
     private final Dlfcn dlfcn;
 
     public AbstractARM64Emulator(String processName, File rootDir, Family family, Collection<BackendFactory> backendFactories, String... envs) {
-        super(true, processName, 0xfffe0000L, 0x10000, rootDir, family, backendFactories);
+        super(true, processName, SVC_BASE, SVC_SIZE, rootDir, family, backendFactories);
 
         backend.switchUserMode();
 
         backend.hook_add_new(new EventMemHook() {
             @Override
             public boolean hook(Backend backend, long address, int size, long value, Object user, UnmappedType unmappedType) {
-                log.warn("{} memory failed: address=0x{}, size={}, value=0x{}", unmappedType, Long.toHexString(address), size, Long.toHexString(value));
+                RegisterContext context = getContext();
+                String description = describeUnmapped(address);
+                log.warn("{} memory failed: address=0x{}{}, size={}, value=0x{}, PC={}, LR={}", unmappedType, Long.toHexString(address), description == null ? "" : " (" + description + ")", size, Long.toHexString(value), context.getPCPointer(), context.getLRPointer());
                 if (LoggerFactory.getLogger(AbstractEmulator.class).isDebugEnabled()) {
                     attach().debug(unmappedType + " memory failed: address=0x" + Long.toHexString(address) + ", size=" + size);
                 }
@@ -91,7 +94,6 @@ public abstract class AbstractARM64Emulator<T extends NewFileIO> extends Abstrac
     }
 
     private Disassembler arm64DisassemblerCache;
-    private final Map<Long, Instruction[]> disassembleCache = new HashMap<>();
 
     private synchronized Disassembler createArm64Disassembler() {
         if (arm64DisassemblerCache == null) {
@@ -102,7 +104,7 @@ public abstract class AbstractARM64Emulator<T extends NewFileIO> extends Abstrac
     }
 
     protected void setupTraps() {
-        int size = getPageAlign();
+        int size = getPageSize();
         backend.mem_map(LR, size, UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_EXEC);
         ByteBuffer buffer = ByteBuffer.allocate(size);
         buffer.order(ByteOrder.LITTLE_ENDIAN);
@@ -155,7 +157,6 @@ public abstract class AbstractARM64Emulator<T extends NewFileIO> extends Abstrac
         syscallHandler.destroy();
 
         IOUtils.close(arm64DisassemblerCache);
-        disassembleCache.clear();
     }
 
     @Override
@@ -190,38 +191,19 @@ public abstract class AbstractARM64Emulator<T extends NewFileIO> extends Abstrac
 
     @Override
     public Instruction[] printAssemble(PrintStream out, long address, int size, int maxLengthLibraryName, InstructionVisitor visitor) {
-        Instruction[] insns = disassembleCache.get(address);
-        byte[] currentCode = backend.mem_read(address, size);
-        boolean needUpdateCache = false;
-        if (insns != null) {
-            byte[] cachedCode = new byte[size];
-            int offset = 0;
-            for (Instruction insn : insns) {
-                byte[] insnBytes = insn.getBytes();
-                System.arraycopy(insnBytes, 0, cachedCode, offset, insnBytes.length);
-                offset += insnBytes.length;
-            }
-
-            if (!Arrays.equals(currentCode, cachedCode)) {
-                needUpdateCache = true;
-            }
-        } else {
-            needUpdateCache = true;
-        }
-        if (needUpdateCache) {
-            insns = disassemble(address, currentCode, false, 0);
-            disassembleCache.put(address, insns);
-        }
+        Instruction[] insns = disassembleCached(address, size, false);
         printAssemble(out, insns, address, maxLengthLibraryName, visitor);
         return insns;
     }
 
+    @SuppressWarnings("resource")
     @Override
     public Instruction[] disassemble(long address, int size, long count) {
         byte[] code = backend.mem_read(address, size);
         return createArm64Disassembler().disasm(code, address, count);
     }
 
+    @SuppressWarnings("resource")
     @Override
     public Instruction[] disassemble(long address, byte[] code, boolean thumb, long count) {
         if (thumb) {
@@ -253,8 +235,8 @@ public abstract class AbstractARM64Emulator<T extends NewFileIO> extends Abstrac
     }
 
     @Override
-    protected int getPageAlignInternal() {
-        return PAGE_ALIGN;
+    public int getPageSize() {
+        return 0x1000;
     }
 
     @Override

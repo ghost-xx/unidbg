@@ -3,6 +3,7 @@ package com.github.unidbg.ios;
 import com.github.unidbg.Emulator;
 import com.github.unidbg.Utils;
 import com.github.unidbg.spi.LibraryFile;
+import com.github.unidbg.utils.ResourceUtils;
 import org.apache.commons.io.FilenameUtils;
 import org.apache.commons.io.IOUtils;
 
@@ -38,28 +39,25 @@ public class URLibraryFile implements LibraryFile {
         if (resolver == null) {
             return null;
         }
-        return resolver.resolveLibrary(dylibName, resolver.getClass());
+        return resolver.resolveLibrary(emulator, dylibName.replace("@loader_path", FilenameUtils.getFullPathNoEndSeparator(path)));
     }
 
     @Override
     public ByteBuffer mapBuffer() throws IOException {
-        if ("file".equalsIgnoreCase(url.getProtocol())) {
-            return Utils.mapBuffer(new File(url.getPath()));
-        } else {
-            return ByteBuffer.wrap(IOUtils.toByteArray(url));
-        }
+        File file = ResourceUtils.toFile(url);
+        return file == null ? ByteBuffer.wrap(IOUtils.toByteArray(url)) : Utils.mapBuffer(file);
     }
 
     @Override
     public long getFileSize() {
-        if ("file".equalsIgnoreCase(url.getProtocol())) {
-            return new File(url.getPath()).length();
-        } else {
-            try {
-                return IOUtils.toByteArray(url).length;
-            } catch (IOException e) {
-                throw new IllegalStateException(e);
-            }
+        File file = ResourceUtils.toFile(url);
+        if (file != null) {
+            return file.length();
+        }
+        try {
+            return IOUtils.toByteArray(url).length;
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
         }
     }
 

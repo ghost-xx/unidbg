@@ -6,8 +6,8 @@ import com.github.unidbg.arm.ARM;
 import com.github.unidbg.arm.FunctionCall;
 import com.github.unidbg.arm.backend.Backend;
 import com.github.unidbg.pointer.UnidbgPointer;
-import org.apache.commons.collections4.Bag;
-import org.apache.commons.collections4.bag.HashBag;
+import org.apache.commons.collections4.MultiSet;
+import org.apache.commons.collections4.multiset.HashMultiSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import unicorn.Arm64Const;
@@ -59,6 +59,16 @@ public abstract class BaseTask implements RunnableTask {
             this.context = backend.context_alloc();
         }
         backend.context_save(this.context);
+        stackPointer = emulator.getContext().getStackPointer();
+    }
+
+    private UnidbgPointer stackPointer;
+
+    /**
+     * @return that of the saved context, null when none was saved yet
+     */
+    public final UnidbgPointer getStackPointer() {
+        return stackPointer;
     }
 
     @Override
@@ -81,9 +91,28 @@ public abstract class BaseTask implements RunnableTask {
         backend.context_restore(this.context);
     }
 
+    @Override
+    public final void withContext(Emulator<?> emulator, Runnable action) {
+        Backend backend = emulator.getBackend();
+        long running = backend.context_alloc();
+        backend.context_save(running);
+        restoreContext(emulator);
+        try {
+            action.run();
+        } finally {
+            backend.context_restore(running);
+            backend.context_free(running);
+        }
+    }
+
     protected final Number continueRun(AbstractEmulator<?> emulator, long until) {
         Backend backend = emulator.getBackend();
         backend.context_restore(this.context);
+        Waiter waiter = getWaiter();
+        if (waiter != null) {
+            waiter.onContinueRun(emulator); // which may write the pc
+            setWaiter(emulator, null);
+        }
         long pc;
         if (emulator.is32Bit()) {
             pc = backend.reg_read(ArmConst.UC_ARM_REG_PC).intValue() & 0xfffffffeL;
@@ -95,11 +124,6 @@ public abstract class BaseTask implements RunnableTask {
         }
         if (log.isDebugEnabled()) {
             log.debug("continue run task={}, pc={}, until=0x{}", this, UnidbgPointer.pointer(emulator, pc), Long.toHexString(until));
-        }
-        Waiter waiter = getWaiter();
-        if (waiter != null) {
-            waiter.onContinueRun(emulator);
-            setWaiter(emulator, null);
         }
         return emulator.emulate(pc, until);
     }
@@ -125,8 +149,7 @@ public abstract class BaseTask implements RunnableTask {
     public static final int THREAD_STACK_PAGE = 64;
 
     protected final UnidbgPointer allocateStack(Emulator<?> emulator) {
-        //stackBlock地址基于MMAP_BASE，必须想办法让它基于STACK_BASE(KVM在使用sp寄存器时会校验，校验失败直接升天）。
-        if (stackSpaceAllocIndex == -1){
+        if (stackSpaceAllocIndex == -1) {
             stackSpaceAllocIndex = emulator.getMemory().allocateThreadIndex();
         }
         return emulator.getMemory().allocateThreadStack(stackSpaceAllocIndex);
@@ -144,21 +167,21 @@ public abstract class BaseTask implements RunnableTask {
     }
 
     private final Stack<FunctionCall> stack = new Stack<>();
-    private final Bag<Long> bag = new HashBag<>();
+    private final MultiSet<Long> returnAddresses = new HashMultiSet<>();
 
     @Override
     public void pushFunction(Emulator<?> emulator, FunctionCall call) {
         stack.push(call);
-        bag.add(call.returnAddress, 1);
+        returnAddresses.add(call.returnAddress, 1);
 
         if (log.isDebugEnabled()) {
-            log.debug("pushFunction call={}, bagCount={}", call.toReadableString(emulator), bag.getCount(call.returnAddress));
+            log.debug("pushFunction call={}, count={}", call.toReadableString(emulator), returnAddresses.getCount(call.returnAddress));
         }
     }
 
     @Override
     public FunctionCall popFunction(Emulator<?> emulator, long address) {
-        if (!bag.contains(address)) {
+        if (!returnAddresses.contains(address)) {
             return null;
         }
 
@@ -170,19 +193,19 @@ public abstract class BaseTask implements RunnableTask {
                 return null;
             }
 
-            bag.remove(address, 1);
+            returnAddresses.remove(address, 1);
             stack.pop();
         } else {
-            bag.remove(address, 1);
+            returnAddresses.remove(address, 1);
             call = stack.pop();
         }
 
         if (log.isDebugEnabled()) {
-            log.debug("popFunction call={}, address={}, stackSize={}, bagCount={}", call.toReadableString(emulator), UnidbgPointer.pointer(emulator, address), stack.size(), bag.getCount(address));
+            log.debug("popFunction call={}, address={}, stackSize={}, count={}", call.toReadableString(emulator), UnidbgPointer.pointer(emulator, address), stack.size(), returnAddresses.getCount(address));
         }
         if (call.returnAddress != address) {
             for (FunctionCall fc : stack) {
-                log.warn("stackCall call={}, bagCount={}", fc.toReadableString(emulator), bag.getCount(fc.returnAddress));
+                log.warn("stackCall call={}, count={}", fc.toReadableString(emulator), returnAddresses.getCount(fc.returnAddress));
             }
         }
         return call;

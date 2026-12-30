@@ -1,7 +1,6 @@
 package com.github.unidbg.ios.file;
 
 import com.github.unidbg.Emulator;
-import com.github.unidbg.file.FileIO;
 import com.github.unidbg.file.ios.BaseDarwinFileIO;
 import com.github.unidbg.file.ios.DarwinFileIO;
 import com.github.unidbg.file.ios.StatStructure;
@@ -31,11 +30,6 @@ public class DumpFileIO extends BaseDarwinFileIO implements DarwinFileIO {
     }
 
     @Override
-    public FileIO dup2() {
-        return this;
-    }
-
-    @Override
     public int fstat(Emulator<?> emulator, StatStructure stat) {
         throw new UnsupportedOperationException();
     }
@@ -46,12 +40,8 @@ public class DumpFileIO extends BaseDarwinFileIO implements DarwinFileIO {
     }
 
     @Override
-    public int getattrlist(AttrList attrList, Pointer attrBuf, int attrBufSize) {
+    public int getattrlist(Emulator<?> emulator, AttrList attrList, Pointer attrBuf, int attrBufSize) {
         throw new UnsupportedOperationException();
     }
 
-    @Override
-    public int getdirentries64(Pointer buf, int bufSize) {
-        throw new UnsupportedOperationException();
-    }
 }

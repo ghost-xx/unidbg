@@ -4,13 +4,21 @@ import com.alibaba.fastjson.JSON;
 import com.github.unidbg.Emulator;
 import com.github.unidbg.Module;
 import com.github.unidbg.file.ios.DarwinFileIO;
+import com.github.unidbg.ios.MachOLoader;
 
+import java.util.Objects;
+import java.util.stream.Stream;
+
+/**
+ * An app whose executable is loaded, and what its UIDevice tells.
+ */
 public class LoadedIpa {
 
     private final Emulator<DarwinFileIO> emulator;
     private final Module executable;
     private final String bundleIdentifier;
     private final String bundleVersion;
+    private final ArgsRequest args = new ArgsRequest();
 
     LoadedIpa(Emulator<DarwinFileIO> emulator, Module executable, String bundleIdentifier, String bundleVersion) {
         this.emulator = emulator;
@@ -27,33 +35,6 @@ public class LoadedIpa {
         return bundleVersion;
     }
 
-    private boolean callFinishLaunchingWithOptions;
-
-    public void setCallFinishLaunchingWithOptions(boolean callFinishLaunchingWithOptions) {
-        this.callFinishLaunchingWithOptions = callFinishLaunchingWithOptions;
-    }
-
-    private String systemName; // iPhone OS
-    private String systemVersion; // 8.3
-    private String model; // iPhone
-    private String name; // My iPhone
-    private String identifierForVendor;
-    private String advertisingIdentifier;
-    private String carrierName;
-
-    public void callEntry() {
-        ArgsRequest args = new ArgsRequest();
-        args.setCallFinishLaunchingWithOptions(callFinishLaunchingWithOptions);
-        args.setSystemName(systemName);
-        args.setSystemVersion(systemVersion);
-        args.setModel(model);
-        args.setName(name);
-        args.setIdentifierForVendor(identifierForVendor);
-        args.setAdvertisingIdentifier(advertisingIdentifier);
-        args.setCarrierName(carrierName);
-        executable.callEntry(emulator, "-args", JSON.toJSONString(args));
-    }
-
     public Module getExecutable() {
         return executable;
     }
@@ -62,31 +43,60 @@ public class LoadedIpa {
         return emulator;
     }
 
-    public void setSystemName(String systemName) {
-        this.systemName = systemName;
+    /**
+     * Calls the main function of the app. Its delegate gets the messages of a launch when the app has the libraries of a firmware, and
+     * the result is 0 as soon as it has been launched, as the main function does not return then. The timers and the main queue of the
+     * app go on with {@link com.github.unidbg.thread.ThreadDispatcher#runThreads(long, java.util.concurrent.TimeUnit)}.
+     *
+     * @return its result
+     */
+    public int callEntry() {
+        if (!((MachOLoader) emulator.getMemory()).isUsingFirmware()) {
+            return executable.callEntry(emulator, "-args", JSON.toJSONString(args));
+        }
+        if (Stream.of(args.getSystemName(), args.getModel(), args.getName(), args.getIdentifierForVendor(), args.getAdvertisingIdentifier(), args.getCarrierName()).anyMatch(Objects::nonNull)) {
+            throw new IllegalStateException("The UIDevice of a firmware asks the services of the system: set the values of DarwinSyscallHandler");
+        }
+        return executable.callEntry(emulator);
     }
 
+    /**
+     * With the libraries of a firmware the delegate always gets the message.
+     */
+    public void setCallFinishLaunchingWithOptions(boolean callFinishLaunchingWithOptions) {
+        args.setCallFinishLaunchingWithOptions(callFinishLaunchingWithOptions);
+    }
+
+    /**
+     * The initializers of the app have run already: set it in {@link EmulatorConfigurator#configure} if they ask for it.
+     * @see MachOLoader#setSystemVersion(String)
+     */
     public void setSystemVersion(String systemVersion) {
-        this.systemVersion = systemVersion;
+        ((MachOLoader) emulator.getMemory()).setSystemVersion(systemVersion);
+    }
+
+    public void setSystemName(String systemName) {
+        args.setSystemName(systemName);
     }
 
     public void setModel(String model) {
-        this.model = model;
+        args.setModel(model);
     }
 
     public void setName(String name) {
-        this.name = name;
+        args.setName(name);
     }
 
     public void setIdentifierForVendor(String identifierForVendor) {
-        this.identifierForVendor = identifierForVendor;
+        args.setIdentifierForVendor(identifierForVendor);
     }
 
     public void setAdvertisingIdentifier(String advertisingIdentifier) {
-        this.advertisingIdentifier = advertisingIdentifier;
+        args.setAdvertisingIdentifier(advertisingIdentifier);
     }
 
     public void setCarrierName(String carrierName) {
-        this.carrierName = carrierName;
+        args.setCarrierName(carrierName);
     }
+
 }

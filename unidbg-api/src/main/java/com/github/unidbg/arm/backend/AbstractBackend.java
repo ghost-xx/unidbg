@@ -6,10 +6,15 @@ import com.github.unidbg.arm.Cpsr;
 import com.github.unidbg.debugger.BreakPoint;
 import com.github.unidbg.debugger.BreakPointCallback;
 import com.github.unidbg.pointer.UnidbgPointer;
+import com.sun.jna.Pointer;
 import unicorn.Arm64Const;
 import unicorn.ArmConst;
 
+import java.io.File;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 
 public abstract class AbstractBackend implements Backend {
@@ -24,7 +29,7 @@ public abstract class AbstractBackend implements Backend {
         }
         @Override
         public void setTemporary(boolean temporary) {
-            this.isTemporary = true;
+            this.isTemporary = temporary;
         }
         @Override
         public boolean isTemporary() {
@@ -38,6 +43,50 @@ public abstract class AbstractBackend implements Backend {
         public boolean isThumb() {
             return thumb;
         }
+    }
+
+    private final List<HostPages> files = new ArrayList<>();
+
+    @Override
+    public final void mem_map_file(long address, long size, int perms, File file, long offset) throws BackendException {
+        mem_map_file(address, size, perms, file, offset, FileChanges.NONE);
+    }
+
+    /**
+     * The pages with changes are no longer those of the file, and take memory.
+     */
+    @Override
+    public void mem_map_file(long address, long size, int perms, File file, long offset, FileChanges changes) throws BackendException {
+        HostPages mapped = HostPages.map(file, offset, size);
+        files.add(mapped);
+        Pointer memory = mapped.getMemory();
+        for (long page = 0; page < size; page += FileChanges.PAGE_SIZE) {
+            if (changes.isChanged(page)) {
+                changes.apply(page, memory.getByteBuffer(page, FileChanges.PAGE_SIZE).order(ByteOrder.LITTLE_ENDIAN));
+            }
+        }
+        mapHostMemory(address, size, perms, Pointer.nativeValue(memory), false);
+    }
+
+    @Override
+    public final void mem_map_ptr(long address, long size, int perms, Pointer memory) throws BackendException {
+        mapHostMemory(address, size, perms, Pointer.nativeValue(memory), true);
+    }
+
+    /**
+     * Gives the guest memory that the host has already.
+     *
+     * @param shared whether the guest may have it at another address too, and somebody uses it when the guest has it no longer
+     */
+    protected abstract void mapHostMemory(long address, long size, int perms, long hostAddress, boolean shared);
+
+    /**
+     * For the end, when nothing of the guest is left to use the files.
+     */
+    @Override
+    public void destroy() throws BackendException {
+        files.forEach(HostPages::close);
+        files.clear();
     }
 
     protected void switchUserMode(boolean is64Bit) {
@@ -65,7 +114,7 @@ public abstract class AbstractBackend implements Backend {
                 throw new UnsupportedOperationException("regId=" + regId);
             }
         } else {
-            if (regId < ArmConst.UC_ARM_REG_D0 || regId > ArmConst.UC_ARM_REG_D15) {
+            if (regId < ArmConst.UC_ARM_REG_D0 || regId > ArmConst.UC_ARM_REG_D31) {
                 throw new UnsupportedOperationException("regId=" + regId);
             }
         }
@@ -88,16 +137,6 @@ public abstract class AbstractBackend implements Backend {
 
     @Override
     public void onInitialize() {
-    }
-
-    @Override
-    public int getPageSize() {
-        return 0;
-    }
-
-    @Override
-    public void registerEmuCountHook(long emu_count) {
-        throw new UnsupportedOperationException();
     }
 
     @Override

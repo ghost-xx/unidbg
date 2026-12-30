@@ -12,6 +12,8 @@ public interface MachO {
     int S_NON_LAZY_SYMBOL_POINTERS = 0x6;
     int S_LAZY_SYMBOL_POINTERS = 0x7;
     int S_MOD_INIT_FUNC_POINTERS = 0x9;
+    int S_THREAD_LOCAL_REGULAR = 0x11; /* initial values of the thread local variables */
+    int S_THREAD_LOCAL_ZEROFILL = 0x12; /* the thread local variables that start as zero */
     int S_INIT_FUNC_OFFSETS = 0x16;
 
     long INDIRECT_SYMBOL_ABS = 0x40000000L;
@@ -71,6 +73,8 @@ public interface MachO {
     int BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED = 0xb0;
     int BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB = 0xc0;
 
+    int BIND_SYMBOL_FLAGS_WEAK_IMPORT = 0x1;
+
     int BIND_TYPE_POINTER = 1;
     int BIND_TYPE_TEXT_ABSOLUTE32 = 2;
     int BIND_TYPE_TEXT_PCREL32 = 3;
@@ -82,18 +86,14 @@ public interface MachO {
     int MAP_PRIVATE = 0x0002; /* [MF|SHM] changes are private */
     int MAP_FIXED = 0x0010; /* [MF|SHM] interpret addr exactly */
     int MAP_ANONYMOUS = 0x1000; /* allocated from memory, swap space */
-    int MAP_MY_FIXED = 0x1234abcd;
 
-    int VM_MEMORY_REALLOC = 6;
 
     long _COMM_PAGE32_BASE_ADDRESS = (0xffff4000L);
-
-    long _KERNEL_BASE64 = 0xffffff80001f0000L;
-    long _COMM_PAGE64_BASE_ADDRESS = _KERNEL_BASE64 + 0xc000 /* In TTBR0 */;
 
     int VM_FLAGS_FIXED = 0x0000;
     int VM_FLAGS_ANYWHERE = 0x0001;
     int VM_FLAGS_OVERWRITE = 0x4000; /* delete any existing mappings first */
+    int VM_FLAGS_OF_MMAP = 0xff070002; /* those that mmap takes for a descriptor: the tag, VM_FLAGS_SUPERPAGE_MASK, VM_FLAGS_PURGABLE */
 
     int F_GETPATH = 50; /* return the full path of the fd */
 
